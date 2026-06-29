@@ -45,6 +45,7 @@ CREATE TABLE medialist (
 
   -- Film-specific fields
   in_library BOOLEAN DEFAULT FALSE,
+  seen BOOLEAN DEFAULT FALSE,
   streaming_sources JSONB DEFAULT '[]',
   manual_streaming_sources JSONB DEFAULT '[]',
   runtime INTEGER,

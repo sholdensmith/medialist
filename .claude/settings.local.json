@@ -11,7 +11,14 @@
       "Bash(git commit:*)",
       "mcp__Supabase__list_projects",
       "mcp__Supabase__list_tables",
-      "mcp__Supabase__apply_migration"
+      "mcp__Supabase__apply_migration",
+      "Bash(git fetch *)",
+      "Bash(git stash *)",
+      "Bash(git pull *)",
+      "mcp__claude_ai_Supabase__list_projects"
     ]
-  }
+  },
+  "disabledMcpjsonServers": [
+    "firecrawl"
+  ]
 }

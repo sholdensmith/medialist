@@ -65,6 +65,7 @@ const elements = {
   filmsStreamableFilter: document.getElementById('films-streamable-filter'),
   filmsLibraryFilter: document.getElementById('films-library-filter'),
   filmsUnavailableFilter: document.getElementById('films-unavailable-filter'),
+  filmsSeenFilter: document.getElementById('films-seen-filter'),
   filmsRankingFilter: document.getElementById('films-ranking-filter'),
   filmsSort: document.getElementById('films-sort'),
 
@@ -87,7 +88,7 @@ const PERSISTED_FILTER_IDS = [
   'music-sort', 'music-filter', 'music-genre-filter',
   'films-search-mode', 'films-filter', 'films-type-filter', 'films-service-filter',
   'films-streamable-filter', 'films-library-filter', 'films-unavailable-filter',
-  'films-ranking-filter', 'films-sort',
+  'films-seen-filter', 'films-ranking-filter', 'films-sort',
   'books-status-filter', 'books-type-filter', 'books-tag-filter', 'books-sort', 'books-filter',
 ];
 
@@ -302,6 +303,7 @@ function setupEventListeners() {
   elements.filmsStreamableFilter.addEventListener('change', renderFilms);
   elements.filmsLibraryFilter.addEventListener('change', renderFilms);
   elements.filmsUnavailableFilter.addEventListener('change', renderFilms);
+  elements.filmsSeenFilter.addEventListener('change', renderFilms);
   elements.filmsRankingFilter.addEventListener('change', renderFilms);
   elements.filmsSort.addEventListener('change', renderFilms);
   elements.filmsFilter.addEventListener('input', debounce(renderFilms, 150));
@@ -1326,6 +1328,14 @@ function renderFilms() {
     });
   }
 
+  // Apply seen filter
+  const seenFilter = elements.filmsSeenFilter?.value || '';
+  if (seenFilter === 'seen') {
+    films = films.filter(f => f.seen);
+  } else if (seenFilter === 'unseen') {
+    films = films.filter(f => !f.seen);
+  }
+
   // Apply ranking list filter
   const rankingFilter = elements.filmsRankingFilter?.value || '';
   const rankByFilmId = new Map();
@@ -1415,9 +1425,11 @@ function renderFilms() {
               ${film.year ? `<span>${film.year}</span>` : ''}
               ${film.runtime ? `<span>${formatRuntime(film.runtime)}</span>` : ''}
             </div>
+            ${film.seen ? '<div class="card-flags"><span class="seen-badge">✓ Seen</span></div>' : ''}
             ${rankingBadges ? `<div class="ranking-badges">${rankingBadges}</div>` : ''}
             ${streamingBadges ? `<div class="streaming-badges">${streamingBadges}</div>` : ''}
             <div class="card-actions">
+              <button class="btn btn-small ${film.seen ? 'btn-success' : 'btn-secondary'}" onclick="toggleFilmSeen('${filmIdJs}')">${film.seen ? 'Seen' : 'Mark Seen'}</button>
               <button class="btn btn-small ${film.in_library ? 'btn-success' : 'btn-secondary'}" onclick="toggleFilmLibrary('${filmIdJs}')">${film.in_library ? 'In Library' : 'Add to Library'}</button>
               ${film.external_id ? `<button class="btn-refresh" data-refresh-id="${escapeHtml(film.id)}" onclick="refreshFilmSources('${filmIdJs}')" title="Refresh streaming sources">↻</button>` : ''}
               <button class="btn-remove" onclick="removeMedia('${filmIdJs}', 'films')" title="Remove">&times;</button>
@@ -1491,6 +1503,15 @@ async function toggleFilmLibrary(id) {
   if (!film) return;
 
   film.in_library = !film.in_library;
+  await saveItem(film);
+  renderFilms();
+}
+
+async function toggleFilmSeen(id) {
+  const film = mediaList.find(m => m.id === id);
+  if (!film) return;
+
+  film.seen = !film.seen;
   await saveItem(film);
   renderFilms();
 }
@@ -2650,6 +2671,7 @@ window.addBook = addBook;
 window.removeMedia = removeMedia;
 window.scrollToItem = scrollToItem;
 window.toggleFilmLibrary = toggleFilmLibrary;
+window.toggleFilmSeen = toggleFilmSeen;
 window.refreshFilmSources = refreshFilmSources;
 window.openBookModal = openBookModal;
 window.updateBookField = updateBookField;

@@ -625,6 +625,23 @@ header .subtitle {
   border: 1px solid rgba(251, 191, 36, 0.35);
 }
 
+.card-flags {
+  display: flex;
+  gap: 0.25rem;
+  flex-wrap: wrap;
+  margin-top: 0.5rem;
+}
+
+.seen-badge {
+  padding: 0.15rem 0.4rem;
+  border-radius: 3px;
+  font-size: 0.65rem;
+  font-weight: 600;
+  background: rgba(74, 222, 128, 0.15);
+  color: var(--success);
+  border: 1px solid rgba(74, 222, 128, 0.4);
+}
+
 /* Streaming badges */
 .streaming-badges {
   display: flex;

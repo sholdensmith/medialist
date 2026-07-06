@@ -29,7 +29,7 @@ export const handler = async (event, context) => {
     console.log(`Found ${supabaseFilms.length} films in database`);
 
     // 3. Match Criterion films with Supabase films
-    const { matches, unmatched } = matchFilms(criterionFilms, supabaseFilms);
+    const { matches } = matchFilms(criterionFilms, supabaseFilms);
     log.matched = matches.length;
     console.log(`Matched ${matches.length} films`);
 
@@ -41,7 +41,7 @@ export const handler = async (event, context) => {
       type: 'sub'
     };
 
-    for (const { supabaseFilm, criterionFilm } of matches) {
+    for (const { supabaseFilm } of matches) {
       try {
         const manualSources = supabaseFilm.manual_streaming_sources || [];
 

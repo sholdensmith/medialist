@@ -2,8 +2,10 @@
 
 ## Project Structure & Module Organization
 - `index.html` contains the single-page UI markup and modals.
-- `app.js` holds all client-side logic (state, API calls, rendering).
+- `app.js` holds client-side logic (state, API calls, rendering). Dynamic DOM uses delegated `data-action` handlers — never inline `onclick` with interpolated values.
+- `src/shared.js` holds pure helpers (parsing, sorting, matching, escaping). It loads as a classic script before `app.js` and is also require()d by the unit tests; keep it free of DOM and network access.
 - `styles.css` provides global styling and component classes.
+- `sw.js` + `manifest.webmanifest` provide PWA install/offline support (network-first caching).
 - `netlify/functions/spotify-token.js` is the serverless function for Spotify auth.
 - `migrate.js` is an optional Node script to import legacy data.
 - `README.md` and `SETUP.md` document setup, schema, and deployment.
@@ -20,8 +22,10 @@
 - Keep app logic centralized in `app.js` unless adding a clearly separated module.
 
 ## Testing Guidelines
-- No automated test framework is configured.
-- Validate changes manually in the browser: search, add/remove items, settings, and modals.
+- `npm test` runs Vitest unit tests for `src/shared.js` (see `test/`); `npm run lint` runs ESLint. Both run in CI.
+- Put new pure logic in `src/shared.js` and cover it with a unit test.
+- Always escape interpolated values with `escapeHtml` when building HTML strings.
+- Validate UI changes manually in the browser: search, add/remove items, settings, and modals.
 - For Spotify-related changes, verify via `netlify dev` so the token function is exercised.
 
 ## Commit & Pull Request Guidelines

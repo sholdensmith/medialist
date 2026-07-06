@@ -6,6 +6,8 @@
   <title>MediaList</title>
   <link rel="stylesheet" href="styles.css">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📚</text></svg>">
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#1a1a2e">
 </head>
 <body>
   <!-- Setup Screen -->
@@ -23,7 +25,7 @@
       <div class="setup-section">
         <h3>Spotify (for Music)</h3>
         <input type="text" id="setup-spotify-client-id" placeholder="Spotify Client ID">
-        <input type="text" id="setup-spotify-client-secret" placeholder="Spotify Client Secret">
+        <input type="password" id="setup-spotify-client-secret" placeholder="Spotify Client Secret (optional — not needed when deployed to Netlify)">
       </div>
 
       <div class="setup-section">
@@ -79,6 +81,7 @@
           <select id="music-sort">
             <option value="year">Year</option>
             <option value="title">Title</option>
+            <option value="added">Recently Added</option>
           </select>
         </label>
       </div>
@@ -136,6 +139,7 @@
             <option value="year">Year</option>
             <option value="title">Title</option>
             <option value="rank">Rank</option>
+            <option value="added">Recently Added</option>
           </select>
         </label>
       </div>
@@ -177,6 +181,7 @@
           <select id="books-sort">
             <option value="year">Year</option>
             <option value="title">Title</option>
+            <option value="added">Recently Added</option>
           </select>
         </label>
       </div>
@@ -213,7 +218,7 @@
             <input type="text" id="settings-spotify-client-id">
           </label>
           <label>
-            Spotify Client Secret
+            Spotify Client Secret (optional — only needed for local use without the Netlify function)
             <input type="password" id="settings-spotify-client-secret">
           </label>
           <label>
@@ -301,11 +306,11 @@
     </div>
   </div>
 
-  <!-- Film Details Modal -->
+  <!-- Media Details Modal (films & albums) -->
   <div id="film-modal" class="modal hidden">
     <div class="modal-content">
       <div class="modal-header">
-        <h2 id="film-modal-title">Film Details</h2>
+        <h2 id="film-modal-title">Details</h2>
         <button class="close-btn" data-close="film-modal">&times;</button>
       </div>
       <div class="modal-body" id="film-modal-body"></div>
@@ -319,6 +324,7 @@
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 
   <!-- App Scripts -->
+  <script src="src/shared.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

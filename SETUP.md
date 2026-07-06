@@ -29,6 +29,8 @@ CREATE TABLE medialist (
 
   -- Common fields
   date_added TIMESTAMPTZ DEFAULT NOW(),
+  rating INTEGER CHECK (rating BETWEEN 1 AND 10),  -- personal rating, any media type
+  -- (notes, below, is also shared by films and albums)
 
   -- Book-specific fields
   status TEXT CHECK (status IN ('want', 'reading', 'read')),
@@ -99,6 +101,25 @@ CREATE POLICY "Allow all access" ON film_rankings
 5. You should see "Success. No rows returned" - this is correct!
 
 > **Upgrading an existing install?** Run just the `film_rankings` portion of the SQL above (everything from `CREATE TABLE film_rankings` down) in the SQL Editor to enable film ranking lists.
+
+> **Upgrading from a version without ratings?** Run this in the SQL Editor to enable the rating field on the details modals:
+> ```sql
+> ALTER TABLE medialist ADD COLUMN IF NOT EXISTS rating INTEGER CHECK (rating BETWEEN 1 AND 10);
+> ```
+
+### A note on the access policy
+
+The `Allow all access` policies above are **single-user mode**: anyone who has your project URL and anon key can read and write your list. That's fine for a personal deployment you don't share, but if you want real protection, enable Supabase email auth and use an authenticated policy instead:
+
+```sql
+DROP POLICY "Allow all access" ON medialist;
+CREATE POLICY "Authenticated access" ON medialist
+  FOR ALL
+  USING (auth.role() = 'authenticated')
+  WITH CHECK (auth.role() = 'authenticated');
+```
+
+(The app currently has no login screen, so only switch to this once you're ready to add a Supabase auth session — otherwise the app will see an empty list.)
 
 ## 3. Get Your Credentials
 

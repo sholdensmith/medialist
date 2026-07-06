@@ -1,5 +1,8 @@
 // MediaList - Unified Media Tracking App
 // Combines album, film, and book tracking in one app
+//
+// Pure helpers (parsing, sorting, matching, escaping) live in src/shared.js,
+// which is loaded before this file and unit-tested with Vitest.
 
 // ============================================================================
 // State & Configuration
@@ -9,12 +12,20 @@ let supabaseClient = null;
 let mediaList = [];
 let allTags = [];
 let filmRankings = [];
-let rankingIndexByImdb = new Map();
-let rankingIndexByTitle = new Map();
+let rankingIndex = { byImdb: new Map(), byTitle: new Map() };
 let availableServices = [];
 let selectedServices = [];
 let spotifyToken = null;
 let spotifyTokenExpiry = 0;
+
+// Raw API results from the most recent searches, referenced by index from the
+// delegated "Add" button handlers so no data is serialized into HTML.
+const lastResults = {
+  music: [],
+  films: [],
+  director: null, // { director, films }
+  books: [],
+};
 
 const CONFIG_KEYS = [
   'supabase_url',
@@ -27,6 +38,9 @@ const CONFIG_KEYS = [
   'selected_country',
   'selected_services'
 ];
+
+const SERVICES_CACHE_KEY = 'watchmode_services_cache';
+const SERVICES_CACHE_TTL = 7 * 24 * 60 * 60 * 1000; // Watchmode's source list rarely changes
 
 // ============================================================================
 // DOM Elements
@@ -92,35 +106,6 @@ const PERSISTED_FILTER_IDS = [
   'books-status-filter', 'books-type-filter', 'books-tag-filter', 'books-sort', 'books-filter',
 ];
 
-// First match wins. "Pop" is last as a catch-all.
-const GENRE_BUCKETS = [
-  { name: 'Hip-Hop', match: ['hip hop', 'rap', 'trap', 'drill', 'grime'] },
-  { name: 'Metal', match: ['metal', 'doom', 'sludge', 'grindcore'] },
-  { name: 'Rock', match: ['rock', 'punk', 'hardcore', 'emo', 'grunge', 'shoegaze'] },
-  { name: 'Ambient', match: ['ambient', 'drone', 'new age'] },
-  { name: 'Electronic', match: ['electronic', 'techno', 'house', 'edm', 'dubstep', 'drum and bass', 'idm', 'synthwave', 'trance', 'breakbeat'] },
-  { name: 'R&B/Soul', match: ['r&b', 'soul', 'funk', 'motown'] },
-  { name: 'Jazz', match: ['jazz', 'bossa nova', 'swing', 'bebop'] },
-  { name: 'Classical', match: ['classical', 'baroque', 'opera', 'chamber', 'orchestra', 'symphony'] },
-  { name: 'Blues', match: ['blues'] },
-  { name: 'Folk', match: ['folk', 'americana', 'bluegrass', 'singer-songwriter'] },
-  { name: 'Country', match: ['country', 'honky tonk'] },
-  { name: 'Reggae', match: ['reggae', 'dub', 'dancehall', 'ska'] },
-  { name: 'Latin', match: ['latin', 'reggaeton', 'salsa', 'cumbia'] },
-  { name: 'World', match: ['afrobeats', 'k-pop', 'j-pop', 'bollywood', 'arabic', 'mandopop'] },
-  { name: 'Pop', match: ['pop'] },
-];
-
-function bucketsForGenres(genres) {
-  const result = new Set();
-  (genres || []).forEach(g => {
-    const lower = g.toLowerCase();
-    const hit = GENRE_BUCKETS.find(b => b.match.some(m => lower.includes(m)));
-    if (hit) result.add(hit.name);
-  });
-  return result;
-}
-
 function restoreFilter(id) {
   const el = document.getElementById(id);
   if (!el) return;
@@ -153,6 +138,8 @@ function setupFilterPersistence() {
 document.addEventListener('DOMContentLoaded', init);
 
 async function init() {
+  registerServiceWorker();
+
   // Check if setup is needed
   const supabaseUrl = localStorage.getItem('supabase_url');
   const supabaseKey = localStorage.getItem('supabase_key');
@@ -186,6 +173,15 @@ async function init() {
   }
 }
 
+function registerServiceWorker() {
+  // Skip on file:// where service workers aren't available
+  if (!('serviceWorker' in navigator)) return;
+  if (location.protocol !== 'https:' && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') return;
+  navigator.serviceWorker.register('sw.js').catch(error => {
+    console.warn('Service worker registration failed:', error);
+  });
+}
+
 function showSetupScreen() {
   elements.setupScreen.classList.remove('hidden');
   elements.mainApp.classList.add('hidden');
@@ -206,7 +202,7 @@ function saveSetup() {
   const key = document.getElementById('setup-supabase-key').value.trim();
 
   if (!url || !key) {
-    alert('Supabase URL and Key are required');
+    showAlertDialog('Supabase URL and Key are required');
     return;
   }
 
@@ -247,6 +243,7 @@ function showMainApp() {
 
 function setupEventListeners() {
   setupFilterPersistence();
+  setupDelegatedHandlers();
 
   // Tab switching
   elements.tabs.forEach(tab => {
@@ -371,6 +368,82 @@ function setupEventListeners() {
   });
 }
 
+// ============================================================================
+// Delegated event handling
+//
+// Dynamic content (cards, search results, modals) never carries inline
+// handlers. Elements declare a data-action and the handlers below look the
+// item up in state — nothing user- or API-controlled is executed as code.
+// ============================================================================
+
+const clickActions = {
+  'close-results': el => {
+    const results = el.closest('.search-results');
+    if (results) results.classList.add('hidden');
+  },
+  'jump-to': el => scrollToItem(el.dataset.itemId),
+  'add-album': el => addAlbum(lastResults.music[Number(el.dataset.index)]),
+  'spotify-open': el => openSpotifyLink(el.dataset.spotifyId, el.dataset.webUrl),
+  'add-film': el => addFilm(lastResults.films[Number(el.dataset.index)]),
+  'add-film-tmdb': el => {
+    if (!lastResults.director) return;
+    addFilmFromTmdb(lastResults.director.films[Number(el.dataset.index)], lastResults.director.director);
+  },
+  'add-book': el => addBook(lastResults.books[Number(el.dataset.index)]),
+  'remove-media': el => removeMedia(el.dataset.itemId, el.dataset.tab),
+  'toggle-seen': el => toggleFilmFlag(el.dataset.itemId, 'seen'),
+  'toggle-library': el => toggleFilmFlag(el.dataset.itemId, 'in_library'),
+  'refresh-sources': el => refreshFilmSources(el.dataset.itemId),
+  'open-book-modal': el => openBookModal(el.dataset.itemId),
+  'open-media-modal': el => openMediaModal(el.dataset.itemId),
+  'add-book-tag': el => addBookTag(el.dataset.itemId),
+  'remove-book-tag': el => removeBookTag(el.dataset.itemId, el.dataset.tag),
+  'delete-global-tag': el => deleteGlobalTag(el.dataset.tag),
+  'delete-ranking-list': el => deleteRankingList(el.dataset.name),
+};
+
+const changeActions = {
+  'book-field': el => updateBookField(el.dataset.itemId, el.dataset.field, readFieldValue(el)),
+  'media-field': el => updateMediaField(el.dataset.itemId, el.dataset.field, readFieldValue(el)),
+  'toggle-service': el => toggleService(Number(el.value)),
+};
+
+function readFieldValue(el) {
+  if (el.type === 'checkbox') return el.checked;
+  if (el.dataset.field === 'is_fiction') {
+    return el.value === 'true' ? true : el.value === 'false' ? false : null;
+  }
+  if (el.dataset.field === 'rating') {
+    return el.value === '' ? null : parseInt(el.value, 10);
+  }
+  return el.value;
+}
+
+function setupDelegatedHandlers() {
+  document.addEventListener('click', e => {
+    const el = e.target.closest('[data-action]');
+    if (!el) return;
+    const handler = clickActions[el.dataset.action];
+    if (!handler) return;
+    if (el.tagName === 'A') e.preventDefault();
+    handler(el, e);
+  });
+
+  document.addEventListener('change', e => {
+    const el = e.target.closest('[data-action]');
+    if (!el) return;
+    const handler = changeActions[el.dataset.action];
+    if (handler) handler(el, e);
+  });
+
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && e.target.matches('input[data-action="new-tag-input"]')) {
+      e.preventDefault();
+      addBookTag(e.target.dataset.itemId);
+    }
+  });
+}
+
 function switchTab(tabName) {
   localStorage.setItem('active_tab', tabName);
   elements.tabs.forEach(tab => {
@@ -388,7 +461,9 @@ function switchTab(tabName) {
 
 async function loadAllData() {
   try {
-    // Supabase caps results at 1000 rows by default, so paginate
+    // Supabase caps results at 1000 rows by default, so paginate.
+    // `id` is a unique tiebreaker: paging over `year` alone can skip or
+    // duplicate rows when many share a year.
     let allData = [];
     let from = 0;
     const pageSize = 1000;
@@ -397,6 +472,7 @@ async function loadAllData() {
         .from('medialist')
         .select('*')
         .order('year', { ascending: false, nullsFirst: true })
+        .order('id')
         .range(from, from + pageSize - 1);
       if (error) throw error;
       allData = allData.concat(data || []);
@@ -405,13 +481,7 @@ async function loadAllData() {
     }
 
     mediaList = allData;
-
-    // Extract all unique tags from books
-    const tagSet = new Set();
-    mediaList.filter(m => m.type === 'book').forEach(book => {
-      (book.tags || []).forEach(tag => tagSet.add(tag));
-    });
-    allTags = Array.from(tagSet).sort();
+    recomputeTags();
 
     // Load selected services
     selectedServices = JSON.parse(localStorage.getItem('selected_services') || '[]');
@@ -422,6 +492,14 @@ async function loadAllData() {
   }
 
   await loadFilmRankings();
+}
+
+function recomputeTags() {
+  const tagSet = new Set();
+  mediaList.filter(m => m.type === 'book').forEach(book => {
+    (book.tags || []).forEach(tag => tagSet.add(tag));
+  });
+  allTags = Array.from(tagSet).sort();
 }
 
 async function loadFilmRankings() {
@@ -446,7 +524,20 @@ async function loadFilmRankings() {
     console.warn('Film rankings unavailable:', error.message);
     filmRankings = [];
   }
-  buildRankingIndex();
+  rankingIndex = buildRankingIndex(filmRankings);
+}
+
+function getFilmRankings(film) {
+  return matchFilmRankings(film, rankingIndex);
+}
+
+function resortMediaList() {
+  mediaList.sort((a, b) => {
+    if (a.year === null && b.year === null) return 0;
+    if (a.year === null) return 1;
+    if (b.year === null) return -1;
+    return b.year - a.year;
+  });
 }
 
 async function saveItem(item) {
@@ -463,18 +554,40 @@ async function saveItem(item) {
       mediaList[index] = item;
     } else {
       mediaList.push(item);
-      // Re-sort by year (newest first)
-      mediaList.sort((a, b) => {
-        if (a.year === null && b.year === null) return 0;
-        if (a.year === null) return 1;
-        if (b.year === null) return -1;
-        return b.year - a.year;
-      });
+      resortMediaList();
     }
 
   } catch (error) {
     console.error('Error saving item:', error);
     throw error;
+  }
+}
+
+// Bulk upsert in chunks. PostgREST requires uniform keys per request, so
+// items are grouped by type and padded with nulls before chunking.
+async function saveItemsBatch(items) {
+  const byType = new Map();
+  items.forEach(item => {
+    const key = item.type || 'unknown';
+    if (!byType.has(key)) byType.set(key, []);
+    byType.get(key).push(item);
+  });
+
+  for (const group of byType.values()) {
+    const keys = new Set();
+    group.forEach(item => Object.keys(item).forEach(k => keys.add(k)));
+    const uniform = group.map(item => {
+      const row = {};
+      keys.forEach(k => { row[k] = item[k] === undefined ? null : item[k]; });
+      return row;
+    });
+
+    for (let i = 0; i < uniform.length; i += 500) {
+      const { error } = await supabaseClient
+        .from('medialist')
+        .upsert(uniform.slice(i, i + 500));
+      if (error) throw error;
+    }
   }
 }
 
@@ -508,11 +621,8 @@ function renderAll() {
 
 function populateFilters() {
   // Populate book tag filter
-  const tagFilter = elements.booksTagFilter;
-  tagFilter.innerHTML = '<option value="">All Tags</option>';
-  allTags.forEach(tag => {
-    tagFilter.innerHTML += `<option value="${tag}">${tag}</option>`;
-  });
+  elements.booksTagFilter.innerHTML = '<option value="">All Tags</option>' +
+    allTags.map(tag => `<option value="${escapeHtml(tag)}">${escapeHtml(tag)}</option>`).join('');
 
   // Populate film service filter
   loadStreamingServices();
@@ -526,19 +636,11 @@ function populateFilters() {
 // ============================================================================
 
 async function getSpotifyToken() {
-  // Check if using Netlify function (production) or direct auth (dev with local proxy)
-  const clientId = localStorage.getItem('spotify_client_id');
-  const clientSecret = localStorage.getItem('spotify_client_secret');
-
-  if (!clientId || !clientSecret) {
-    throw new Error('Spotify credentials not configured');
-  }
-
   if (spotifyToken && Date.now() < spotifyTokenExpiry) {
     return spotifyToken;
   }
 
-  // Try Netlify function first
+  // Try the Netlify function first: it needs no credentials in the browser
   try {
     const response = await fetch('/.netlify/functions/spotify-token');
     if (response.ok) {
@@ -547,11 +649,18 @@ async function getSpotifyToken() {
       spotifyTokenExpiry = Date.now() + (data.expires_in - 60) * 1000;
       return spotifyToken;
     }
-  } catch (e) {
+  } catch {
     // Netlify function not available, fall back to direct auth
   }
 
-  // Direct auth (works in dev or if client secret is provided)
+  // Direct auth (dev fallback; requires credentials entered in Settings)
+  const clientId = localStorage.getItem('spotify_client_id');
+  const clientSecret = localStorage.getItem('spotify_client_secret');
+
+  if (!clientId || !clientSecret) {
+    throw new Error('Spotify is not configured. Set SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET in Netlify, or enter credentials in Settings for local use.');
+  }
+
   const response = await fetch('https://accounts.spotify.com/api/token', {
     method: 'POST',
     headers: {
@@ -599,24 +708,18 @@ async function searchMusic() {
   elements.musicSearchResults.classList.remove('hidden');
 
   try {
-    const token = await getSpotifyToken();
-    const response = await fetch(
-      `https://api.spotify.com/v1/search?q=${encodeURIComponent(query)}&type=album&limit=12`,
-      { headers: { 'Authorization': `Bearer ${token}` } }
-    );
-
-    if (!response.ok) throw new Error('Search failed');
-
-    const data = await response.json();
+    const data = await spotifyFetch(`/search?q=${encodeURIComponent(query)}&type=album&limit=12`);
     displayMusicSearchResults(data.albums.items);
 
   } catch (error) {
     console.error('Music search error:', error);
-    elements.musicSearchResults.innerHTML = `<p style="color: var(--accent);">Search failed: ${error.message}</p>`;
+    elements.musicSearchResults.innerHTML = `<p style="color: var(--accent);">Search failed: ${escapeHtml(error.message)}</p>`;
   }
 }
 
 function displayMusicSearchResults(albums) {
+  lastResults.music = albums;
+
   if (albums.length === 0) {
     elements.musicSearchResults.innerHTML = '<p>No albums found</p>';
     return;
@@ -625,27 +728,26 @@ function displayMusicSearchResults(albums) {
   const existingIds = new Set(mediaList.filter(m => m.type === 'album').map(m => m.spotify_id));
 
   elements.musicSearchResults.innerHTML = `
-    <h3>Search Results <button class="close-btn" onclick="this.closest('.search-results').classList.add('hidden')">&times;</button></h3>
-    ${albums.map(album => {
+    <h3>Search Results <button class="close-btn" data-action="close-results">&times;</button></h3>
+    ${albums.map((album, index) => {
       const year = album.release_date ? parseInt(album.release_date.substring(0, 4)) : null;
       const isAdded = existingIds.has(album.id);
-      const coverUrl = album.images[0]?.url || '';
-      const spotifyAppUrl = buildSpotifyAppUrl(album.id, album.external_urls.spotify);
-      const spotifyWebUrl = buildSpotifyWebUrl(album.id, album.external_urls.spotify);
+      const coverUrl = album.images?.[0]?.url || '';
+      const spotifyWebUrl = buildSpotifyWebUrl(album.id, album.external_urls?.spotify);
 
       return `
         <div class="search-result-item">
-          <img src="${coverUrl}" alt="${album.name}" onerror="this.style.display='none'">
+          <img src="${escapeHtml(coverUrl)}" alt="${escapeHtml(album.name)}" onerror="this.style.display='none'">
           <div class="info">
-            <div class="title">${album.name}</div>
-            <div class="meta">${album.artists[0]?.name || 'Unknown'} ${year ? `(${year})` : ''}</div>
+            <div class="title">${escapeHtml(album.name)}</div>
+            <div class="meta">${escapeHtml(album.artists?.[0]?.name || 'Unknown')} ${year ? `(${year})` : ''}</div>
           </div>
           <div class="actions">
             ${isAdded
-              ? `<span class="added-indicator" onclick="scrollToItem('spotify:album:${escapeJs(album.id)}')" title="Jump to item">Added</span>`
-              : `<button class="btn btn-small btn-success" onclick="addAlbum('${escapeJs(album.id)}', '${escapeJs(album.name)}', '${escapeJs(album.artists[0]?.name || 'Unknown')}', ${year}, '${escapeJs(coverUrl)}', '${escapeJs(album.external_urls.spotify)}', '${escapeJs(album.artists[0]?.id || '')}')">Add</button>`
+              ? `<span class="added-indicator" data-action="jump-to" data-item-id="spotify:album:${escapeHtml(album.id)}" title="Jump to item">Added</span>`
+              : `<button class="btn btn-small btn-success" data-action="add-album" data-index="${index}">Add</button>`
             }
-            <a href="${escapeHtml(spotifyAppUrl)}" target="_blank" class="btn btn-small btn-secondary" onclick="return openSpotifyLink('${album.id}', '${escapeHtml(spotifyWebUrl)}')">Spotify</a>
+            <a href="${escapeHtml(spotifyWebUrl)}" target="_blank" class="btn btn-small btn-secondary" data-action="spotify-open" data-spotify-id="${escapeHtml(album.id)}" data-web-url="${escapeHtml(spotifyWebUrl)}">Spotify</a>
           </div>
         </div>
       `;
@@ -653,30 +755,33 @@ function displayMusicSearchResults(albums) {
   `;
 }
 
-async function addAlbum(spotifyId, title, artist, year, coverUrl, spotifyUrl, artistId) {
-  const genres = await fetchArtistGenres(artistId);
-  const album = {
-    id: `spotify:album:${spotifyId}`,
+async function addAlbum(album) {
+  if (!album) return;
+
+  const year = album.release_date ? parseInt(album.release_date.substring(0, 4)) : null;
+  const genres = await fetchArtistGenres(album.artists?.[0]?.id || '');
+  const item = {
+    id: `spotify:album:${album.id}`,
     type: 'album',
-    title,
-    creator: artist,
+    title: album.name,
+    creator: album.artists?.[0]?.name || 'Unknown',
     year,
-    image_url: coverUrl,
-    external_url: spotifyUrl,
-    external_id: spotifyId,
-    spotify_id: spotifyId,
-    spotify_url: spotifyUrl,
+    image_url: album.images?.[0]?.url || '',
+    external_url: album.external_urls?.spotify || '',
+    external_id: album.id,
+    spotify_id: album.id,
+    spotify_url: album.external_urls?.spotify || '',
     genres,
     date_added: new Date().toISOString()
   };
 
   try {
-    await saveItem(album);
+    await saveItem(item);
     renderMusic();
-    // Update search results to show "Added"
-    searchMusic();
+    // Re-render cached results so the button flips to "Added" (no new API call)
+    displayMusicSearchResults(lastResults.music);
   } catch (error) {
-    alert('Failed to add album: ' + error.message);
+    showAlertDialog('Failed to add album: ' + error.message);
   }
 }
 
@@ -778,32 +883,37 @@ function renderMusic() {
 
   // Group by selected sort method
   const sortBy = elements.musicSort.value;
-  const grouped = sortBy === 'title'
-    ? groupByTitle(albums, compareByCreator)
-    : groupByYear(albums, compareByCreator);
+  const grouped = sortBy === 'added'
+    ? groupByDateAdded(albums)
+    : sortBy === 'title'
+      ? groupByTitle(albums, compareByCreator)
+      : groupByYear(albums, compareByCreator);
 
   elements.musicList.innerHTML = grouped.map(({ year, items }) => `
-    <div class="year-header">${year || 'Unknown Year'}</div>
+    <div class="year-header">${escapeHtml(String(year || 'Unknown Year'))}</div>
     ${items.map(album => {
       const spotifyWebUrl = buildSpotifyWebUrl(album.spotify_id, album.spotify_url || album.external_url);
-      const spotifyAppUrl = buildSpotifyAppUrl(album.spotify_id, spotifyWebUrl);
       const titleText = escapeHtml(album.title);
       const creatorText = escapeHtml(album.creator);
+      const itemIdAttr = escapeHtml(album.id);
       return `
-      <div class="media-card" data-item-id="${escapeHtml(album.id)}">
-        ${album.image_url
-          ? `<img class="poster" src="${escapeHtml(album.image_url)}" alt="${titleText}">`
-          : '<div class="poster-placeholder">🎵</div>'
-        }
+      <div class="media-card" data-item-id="${itemIdAttr}">
+        <button class="poster-button" data-action="open-media-modal" data-item-id="${itemIdAttr}" title="View details">
+          ${album.image_url
+            ? `<img class="poster" src="${escapeHtml(album.image_url)}" alt="${titleText}">`
+            : '<div class="poster-placeholder">🎵</div>'
+          }
+        </button>
         <div class="card-body">
           <div class="card-title" title="${titleText}">${titleText}</div>
           <div class="card-meta">
             <span>${creatorText}</span>
             ${album.year ? `<span>${album.year}</span>` : ''}
           </div>
+          ${album.rating ? `<div class="card-flags"><span class="rating-badge">★ ${album.rating}</span></div>` : ''}
           <div class="card-actions">
-            <a href="${escapeHtml(spotifyAppUrl)}" target="_blank" class="btn btn-secondary" onclick="return openSpotifyLink('${escapeHtml(album.spotify_id || '')}', '${escapeHtml(spotifyWebUrl)}')">Spotify</a>
-            <button class="btn-remove" onclick="removeMedia('${escapeJs(album.id)}', 'music')" title="Remove">&times;</button>
+            <a href="${escapeHtml(spotifyWebUrl)}" target="_blank" class="btn btn-secondary" data-action="spotify-open" data-spotify-id="${escapeHtml(album.spotify_id || '')}" data-web-url="${escapeHtml(spotifyWebUrl)}">Spotify</a>
+            <button class="btn-remove" data-action="remove-media" data-item-id="${itemIdAttr}" data-tab="music" title="Remove">&times;</button>
           </div>
         </div>
       </div>
@@ -820,10 +930,25 @@ async function loadStreamingServices() {
   const watchmodeKey = localStorage.getItem('watchmode_key');
   if (!watchmodeKey || availableServices.length > 0) return;
 
+  // The source list barely changes; cache it to save Watchmode quota
+  try {
+    const cached = JSON.parse(localStorage.getItem(SERVICES_CACHE_KEY) || 'null');
+    if (cached && Array.isArray(cached.services) && Date.now() - cached.ts < SERVICES_CACHE_TTL) {
+      availableServices = cached.services;
+      populateServiceFilter();
+      restoreFilter('films-service-filter');
+      renderFilms();
+      return;
+    }
+  } catch {
+    // Bad cache, refetch
+  }
+
   try {
     const response = await fetch(`https://api.watchmode.com/v1/sources/?apiKey=${watchmodeKey}`);
     if (response.ok) {
       availableServices = await response.json();
+      localStorage.setItem(SERVICES_CACHE_KEY, JSON.stringify({ ts: Date.now(), services: availableServices }));
       populateServiceFilter();
       restoreFilter('films-service-filter');
       renderFilms();
@@ -835,15 +960,14 @@ async function loadStreamingServices() {
 
 function populateServiceFilter() {
   const filter = elements.filmsServiceFilter;
-
-  filter.innerHTML = '<option value="">All Services</option>';
+  let options = '<option value="">All Services</option>';
 
   // Only show user's selected services in filter
   if (selectedServices.length > 0) {
     selectedServices.forEach(serviceId => {
       const service = availableServices.find(s => s.id === serviceId);
       if (service) {
-        filter.innerHTML += `<option value="${service.id}">${formatServiceName(service.name)}</option>`;
+        options += `<option value="${service.id}">${escapeHtml(formatServiceName(service.name))}</option>`;
       }
     });
   } else {
@@ -852,10 +976,12 @@ function populateServiceFilter() {
     popular.forEach(name => {
       const service = availableServices.find(s => s.name === name);
       if (service) {
-        filter.innerHTML += `<option value="${service.id}">${formatServiceName(service.name)}</option>`;
+        options += `<option value="${service.id}">${escapeHtml(formatServiceName(service.name))}</option>`;
       }
     });
   }
+
+  filter.innerHTML = options;
 }
 
 function populateServicesSettings() {
@@ -892,8 +1018,8 @@ function populateServicesSettings() {
     const checked = selectedServices.includes(service.id) ? 'checked' : '';
     return `
       <label class="service-checkbox">
-        <input type="checkbox" value="${service.id}" ${checked} onchange="toggleService(${service.id})">
-        ${formatServiceName(service.name)}
+        <input type="checkbox" value="${service.id}" ${checked} data-action="toggle-service">
+        ${escapeHtml(formatServiceName(service.name))}
       </label>
     `;
   }).join('');
@@ -924,7 +1050,7 @@ async function searchFilms() {
 async function searchFilmsByTitle(query) {
   const watchmodeKey = localStorage.getItem('watchmode_key');
   if (!watchmodeKey) {
-    alert('Watchmode API key not configured');
+    showAlertDialog('Watchmode API key not configured');
     return;
   }
 
@@ -939,18 +1065,18 @@ async function searchFilmsByTitle(query) {
     if (!response.ok) throw new Error('Search failed');
 
     const data = await response.json();
-    displayFilmSearchResults(data.results || []);
+    displayFilmSearchResults((data.results || []).slice(0, 12));
 
   } catch (error) {
     console.error('Film search error:', error);
-    elements.filmsSearchResults.innerHTML = `<p style="color: var(--accent);">Search failed: ${error.message}</p>`;
+    elements.filmsSearchResults.innerHTML = `<p style="color: var(--accent);">Search failed: ${escapeHtml(error.message)}</p>`;
   }
 }
 
 async function searchFilmsByDirector(query) {
   const tmdbKey = localStorage.getItem('tmdb_key');
   if (!tmdbKey) {
-    alert('TMDB API key not configured. Add it in Settings to search by director.');
+    showAlertDialog('TMDB API key not configured. Add it in Settings to search by director.');
     return;
   }
 
@@ -989,17 +1115,20 @@ async function searchFilmsByDirector(query) {
     const creditsData = await creditsRes.json();
     const directedFilms = (creditsData.crew || [])
       .filter(c => c.job === 'Director')
-      .sort((a, b) => (b.release_date || '').localeCompare(a.release_date || ''));
+      .sort((a, b) => (b.release_date || '').localeCompare(a.release_date || ''))
+      .slice(0, 30);
 
     displayDirectorSearchResults(director, directedFilms);
 
   } catch (error) {
     console.error('Director search error:', error);
-    elements.filmsSearchResults.innerHTML = `<p style="color: var(--accent);">Director search failed: ${error.message}</p>`;
+    elements.filmsSearchResults.innerHTML = `<p style="color: var(--accent);">Director search failed: ${escapeHtml(error.message)}</p>`;
   }
 }
 
 function displayDirectorSearchResults(director, films) {
+  lastResults.director = { director, films };
+
   if (films.length === 0) {
     elements.filmsSearchResults.innerHTML = `<p>No directed films found for ${escapeHtml(director.name)}</p>`;
     return;
@@ -1014,11 +1143,11 @@ function displayDirectorSearchResults(director, films) {
 
   elements.filmsSearchResults.innerHTML = `
     <h3>
-      ${profileImg ? `<img src="${profileImg}" style="width:30px;height:30px;border-radius:50%;object-fit:cover;margin-right:0.5rem;vertical-align:middle;">` : ''}
+      ${profileImg ? `<img src="${escapeHtml(profileImg)}" style="width:30px;height:30px;border-radius:50%;object-fit:cover;margin-right:0.5rem;vertical-align:middle;">` : ''}
       ${escapeHtml(director.name)} — Filmography (${films.length})
-      <button class="close-btn" onclick="this.closest('.search-results').classList.add('hidden')">&times;</button>
+      <button class="close-btn" data-action="close-results">&times;</button>
     </h3>
-    ${films.slice(0, 30).map(film => {
+    ${films.map((film, index) => {
       const year = film.release_date ? parseInt(film.release_date.substring(0, 4)) : null;
       const posterUrl = film.poster_path
         ? `https://image.tmdb.org/t/p/w92${film.poster_path}`
@@ -1028,7 +1157,7 @@ function displayDirectorSearchResults(director, films) {
 
       return `
         <div class="search-result-item">
-          <img src="${posterUrl}" alt="${escapeHtml(film.title)}" onerror="this.style.display='none'">
+          <img src="${escapeHtml(posterUrl)}" alt="${escapeHtml(film.title)}" onerror="this.style.display='none'">
           <div class="info">
             <div class="title">${escapeHtml(film.title)}</div>
             <div class="meta">${year || 'TBA'}${film.vote_average ? ` · ${film.vote_average.toFixed(1)} ★` : ''}</div>
@@ -1036,7 +1165,7 @@ function displayDirectorSearchResults(director, films) {
           <div class="actions">
             ${isAdded
               ? '<span class="added-indicator">Added</span>'
-              : `<button class="btn btn-small btn-success" onclick="addFilmFromTmdb(${film.id}, '${escapeJs(film.title)}', ${year || 'null'}, '${escapeJs(posterUrl)}', '${escapeJs(director.name)}')">Add</button>`
+              : `<button class="btn btn-small btn-success" data-action="add-film-tmdb" data-index="${index}">Add</button>`
             }
           </div>
         </div>
@@ -1045,15 +1174,22 @@ function displayDirectorSearchResults(director, films) {
   `;
 }
 
-async function addFilmFromTmdb(tmdbId, title, year, posterUrl, directorName) {
+async function addFilmFromTmdb(tmdbFilm, director) {
+  if (!tmdbFilm) return;
+
   const tmdbKey = localStorage.getItem('tmdb_key');
   const watchmodeKey = localStorage.getItem('watchmode_key');
   const omdbKey = localStorage.getItem('omdb_key');
 
+  const title = tmdbFilm.title;
+  const year = tmdbFilm.release_date ? parseInt(tmdbFilm.release_date.substring(0, 4)) : null;
+  const posterUrl = tmdbFilm.poster_path ? `https://image.tmdb.org/t/p/w92${tmdbFilm.poster_path}` : '';
+  const directorName = director?.name || '';
+
   try {
     // Get TMDB movie details for IMDB ID
     const tmdbDetailRes = await fetch(
-      `https://api.themoviedb.org/3/movie/${tmdbId}?language=en-US&append_to_response=external_ids`,
+      `https://api.themoviedb.org/3/movie/${tmdbFilm.id}?language=en-US&append_to_response=external_ids`,
       { headers: { 'Authorization': `Bearer ${tmdbKey}` } }
     );
 
@@ -1083,7 +1219,7 @@ async function addFilmFromTmdb(tmdbId, title, year, posterUrl, directorName) {
             watchmodeId = wmSearchData.title_results[0].id;
           }
         }
-      } catch (e) { /* continue without Watchmode */ }
+      } catch { /* continue without Watchmode */ }
     }
 
     if (watchmodeKey && watchmodeId) {
@@ -1097,7 +1233,7 @@ async function addFilmFromTmdb(tmdbId, title, year, posterUrl, directorName) {
             ? sources.filter(s => s.type === 'sub' || s.type === 'free')
             : [];
         }
-      } catch (e) { /* continue without sources */ }
+      } catch { /* continue without sources */ }
     }
 
     // Optionally fetch OMDb data
@@ -1106,12 +1242,12 @@ async function addFilmFromTmdb(tmdbId, title, year, posterUrl, directorName) {
       try {
         const omdbRes = await fetch(`https://www.omdbapi.com/?apikey=${omdbKey}&i=${imdbId}`);
         if (omdbRes.ok) omdbData = await omdbRes.json();
-      } catch (e) { /* ignore */ }
+      } catch { /* ignore */ }
     }
 
     const filmId = watchmodeId
       ? `watchmode:film:${watchmodeId}`
-      : `tmdb:film:${tmdbId}`;
+      : `tmdb:film:${tmdbFilm.id}`;
 
     const film = {
       id: filmId,
@@ -1122,7 +1258,7 @@ async function addFilmFromTmdb(tmdbId, title, year, posterUrl, directorName) {
       year: year,
       image_url: fullPosterUrl,
       external_url: imdbId ? `https://www.imdb.com/title/${imdbId}` : null,
-      external_id: watchmodeId ? watchmodeId.toString() : tmdbId.toString(),
+      external_id: watchmodeId ? watchmodeId.toString() : tmdbFilm.id.toString(),
       imdb_id: imdbId,
       runtime: runtime || (omdbData.Runtime ? parseInt(omdbData.Runtime) : null),
       director: omdbData.Director || directorName || '',
@@ -1136,17 +1272,20 @@ async function addFilmFromTmdb(tmdbId, title, year, posterUrl, directorName) {
     await saveItem(film);
     renderFilms();
 
-    // Refresh search results to show "Added"
-    const query = elements.filmsSearch.value.trim();
-    if (query) await searchFilmsByDirector(query);
+    // Re-render cached filmography so the button flips to "Added"
+    if (lastResults.director) {
+      displayDirectorSearchResults(lastResults.director.director, lastResults.director.films);
+    }
 
   } catch (error) {
     console.error('Failed to add film from TMDB:', error);
-    alert('Failed to add film: ' + error.message);
+    showAlertDialog('Failed to add film: ' + error.message);
   }
 }
 
 function displayFilmSearchResults(films) {
+  lastResults.films = films;
+
   if (films.length === 0) {
     elements.filmsSearchResults.innerHTML = '<p>No films found</p>';
     return;
@@ -1155,21 +1294,22 @@ function displayFilmSearchResults(films) {
   const existingIds = new Set(mediaList.filter(m => m.type === 'film').map(m => m.external_id?.toString()));
 
   elements.filmsSearchResults.innerHTML = `
-    <h3>Search Results <button class="close-btn" onclick="this.closest('.search-results').classList.add('hidden')">&times;</button></h3>
-    ${films.slice(0, 12).map(film => {
+    <h3>Search Results <button class="close-btn" data-action="close-results">&times;</button></h3>
+    ${films.map((film, index) => {
       const isAdded = existingIds.has(film.id?.toString());
+      const isTv = film.type === 'tv_series' || film.type === 'tv_miniseries' || film.type === 'tv_special';
 
       return `
         <div class="search-result-item">
-          <img src="${film.image_url || ''}" alt="${film.name}" onerror="this.style.display='none'">
+          <img src="${escapeHtml(film.image_url || '')}" alt="${escapeHtml(film.name)}" onerror="this.style.display='none'">
           <div class="info">
-            <div class="title">${film.type === 'tv_series' || film.type === 'tv_miniseries' || film.type === 'tv_special' ? '<span class="media-type-badge tv-badge">TV</span>' : ''}${film.name}</div>
+            <div class="title">${isTv ? '<span class="media-type-badge tv-badge">TV</span>' : ''}${escapeHtml(film.name)}</div>
             <div class="meta">${film.year || ''}</div>
           </div>
           <div class="actions">
             ${isAdded
-              ? `<span class="added-indicator" onclick="scrollToItem('watchmode:film:${film.id}')" title="Jump to item">Added</span>`
-              : `<button class="btn btn-small btn-success" onclick="addFilm(${film.id}, '${escapeJs(film.name || '')}', ${film.year || 'null'}, '${escapeJs(film.image_url || '')}')">Add</button>`
+              ? `<span class="added-indicator" data-action="jump-to" data-item-id="watchmode:film:${escapeHtml(String(film.id))}" title="Jump to item">Added</span>`
+              : `<button class="btn btn-small btn-success" data-action="add-film" data-index="${index}">Add</button>`
             }
           </div>
         </div>
@@ -1178,8 +1318,11 @@ function displayFilmSearchResults(films) {
   `;
 }
 
-async function addFilm(watchmodeId, fallbackTitle = '', fallbackYear = null, fallbackImageUrl = '') {
+async function addFilm(result) {
+  if (!result) return;
+
   const watchmodeKey = localStorage.getItem('watchmode_key');
+  const watchmodeId = result.id;
   const country = 'US'; // Default to US region
 
   try {
@@ -1194,13 +1337,13 @@ async function addFilm(watchmodeId, fallbackTitle = '', fallbackYear = null, fal
     if (detailsRes.ok) {
       try {
         details = await detailsRes.json();
-      } catch (error) {
+      } catch {
         throw new Error('Failed to parse film details');
       }
     } else {
       try {
         details = await detailsRes.json();
-      } catch (error) {
+      } catch {
         details = {};
       }
       detailsErrorMessage = details?.message || 'Failed to load film details';
@@ -1211,7 +1354,7 @@ async function addFilm(watchmodeId, fallbackTitle = '', fallbackYear = null, fal
     if (sourcesRes.ok) {
       try {
         sources = await sourcesRes.json();
-      } catch (error) {
+      } catch {
         sources = [];
       }
     }
@@ -1223,16 +1366,16 @@ async function addFilm(watchmodeId, fallbackTitle = '', fallbackYear = null, fal
       try {
         const omdbRes = await fetch(`https://www.omdbapi.com/?apikey=${omdbKey}&i=${details.imdb_id}`);
         omdbData = await omdbRes.json();
-      } catch (e) { /* ignore */ }
+      } catch { /* ignore */ }
     }
 
-    const title = details.title || details.name || fallbackTitle || null;
+    const title = details.title || details.name || result.name || null;
     if (!title) {
       throw new Error(detailsErrorMessage || 'Film title is missing from Watchmode');
     }
 
-    const year = details.year || fallbackYear || null;
-    const imageUrl = details.poster || fallbackImageUrl || null;
+    const year = details.year || result.year || null;
+    const imageUrl = details.poster || result.image_url || null;
     const streamingSources = Array.isArray(sources)
       ? sources.filter(s => s.type === 'sub' || s.type === 'free')
       : [];
@@ -1262,11 +1405,12 @@ async function addFilm(watchmodeId, fallbackTitle = '', fallbackYear = null, fal
 
     await saveItem(film);
     renderFilms();
-    searchFilms(); // Refresh to show "Added"
+    // Re-render cached results so the button flips to "Added" (no new API call)
+    displayFilmSearchResults(lastResults.films);
 
   } catch (error) {
     console.error('Failed to add film:', error);
-    alert('Failed to add film: ' + error.message);
+    showAlertDialog('Failed to add film: ' + error.message);
   }
 }
 
@@ -1297,10 +1441,10 @@ function renderFilms() {
 
   if (streamableFilter) {
     films = films.filter(f => {
-      const sources = [...(f.streaming_sources || []), ...(f.manual_streaming_sources || [])];
+      const sources = mergeStreamingSources(f);
       // Only consider sources from user's selected services
       if (selectedServices.length > 0) {
-        return sources.some(s => selectedServices.includes(s.source_id) || selectedServices.includes(s.sourceId));
+        return sources.some(s => sourceMatchesService(s, selectedServices));
       }
       return sources.length > 0;
     });
@@ -1313,9 +1457,9 @@ function renderFilms() {
   if (unavailableFilter) {
     films = films.filter(f => {
       if (f.in_library) return false;
-      const sources = [...(f.streaming_sources || []), ...(f.manual_streaming_sources || [])];
+      const sources = mergeStreamingSources(f);
       if (selectedServices.length > 0) {
-        return !sources.some(s => selectedServices.includes(s.source_id) || selectedServices.includes(s.sourceId));
+        return !sources.some(s => sourceMatchesService(s, selectedServices));
       }
       return sources.length === 0;
     });
@@ -1323,7 +1467,7 @@ function renderFilms() {
 
   if (serviceFilter) {
     films = films.filter(f => {
-      const sources = [...(f.streaming_sources || []), ...(f.manual_streaming_sources || [])];
+      const sources = mergeStreamingSources(f);
       return sources.some(s => s.source_id?.toString() === serviceFilter || s.sourceId?.toString() === serviceFilter);
     });
   }
@@ -1370,6 +1514,8 @@ function renderFilms() {
       return rankA - rankB;
     });
     grouped = [{ year: rankingFilter, items }];
+  } else if (sortBy === 'added') {
+    grouped = groupByDateAdded(films);
   } else {
     grouped = sortBy === 'title'
       ? groupByTitle(films)
@@ -1377,26 +1523,19 @@ function renderFilms() {
   }
 
   elements.filmsList.innerHTML = grouped.map(({ year, items }) => `
-    <div class="year-header">${year || 'Unknown Year'}</div>
+    <div class="year-header">${escapeHtml(String(year || 'Unknown Year'))}</div>
     ${items.map(film => {
-      const mergedSources = [...(film.streaming_sources || []), ...(film.manual_streaming_sources || [])];
-      const seen = new Set();
-      const allSources = mergedSources.filter(s => {
-        const id = s.source_id || s.sourceId;
-        if (id && seen.has(id)) return false;
-        if (id) seen.add(id);
-        return true;
-      });
+      const allSources = mergeStreamingSources(film);
       // Only show services the user has selected
       const sources = selectedServices.length > 0
-        ? allSources.filter(s => selectedServices.includes(s.source_id) || selectedServices.includes(s.sourceId))
+        ? allSources.filter(s => sourceMatchesService(s, selectedServices))
         : allSources;
       const streamingBadges = sources.slice(0, 3).map(s => {
         const url = buildStreamingUrl(film, s);
         if (url) {
-          return `<a href="${escapeHtml(url)}" target="_blank" class="streaming-badge streaming-link">${formatServiceName(s.name)}</a>`;
+          return `<a href="${escapeHtml(url)}" target="_blank" class="streaming-badge streaming-link">${escapeHtml(formatServiceName(s.name))}</a>`;
         }
-        return `<span class="streaming-badge">${formatServiceName(s.name)}</span>`;
+        return `<span class="streaming-badge">${escapeHtml(formatServiceName(s.name))}</span>`;
       }).join('');
 
       const rankingBadges = getFilmRankings(film).map(r => {
@@ -1404,16 +1543,23 @@ function renderFilms() {
         return `<span class="ranking-badge" title="${escapeHtml(r.list_name)}${r.rank != null ? ` — #${r.rank}` : ''}">${escapeHtml(badgeText)}</span>`;
       }).join('');
 
+      const flags = [
+        film.seen ? '<span class="seen-badge">✓ Seen</span>' : '',
+        film.rating ? `<span class="rating-badge">★ ${film.rating}</span>` : '',
+      ].filter(Boolean).join('');
+
       const titleText = escapeHtml(film.title);
       const creatorText = escapeHtml(film.creator || film.director || '');
-      const filmIdJs = escapeJs(film.id);
+      const itemIdAttr = escapeHtml(film.id);
 
       return `
-        <div class="media-card" data-item-id="${escapeHtml(film.id)}">
-          ${film.image_url
-            ? `<img class="poster" src="${escapeHtml(film.image_url)}" alt="${titleText}">`
-            : '<div class="poster-placeholder">🎬</div>'
-          }
+        <div class="media-card" data-item-id="${itemIdAttr}">
+          <button class="poster-button" data-action="open-media-modal" data-item-id="${itemIdAttr}" title="View details">
+            ${film.image_url
+              ? `<img class="poster" src="${escapeHtml(film.image_url)}" alt="${titleText}">`
+              : '<div class="poster-placeholder">🎬</div>'
+            }
+          </button>
           <div class="card-body">
             <div class="card-title" title="${titleText}">
               ${film.media_type === 'tv' ? '<span class="media-type-badge tv-badge">TV</span>' : ''}${film.external_url
@@ -1425,14 +1571,14 @@ function renderFilms() {
               ${film.year ? `<span>${film.year}</span>` : ''}
               ${film.runtime ? `<span>${formatRuntime(film.runtime)}</span>` : ''}
             </div>
-            ${film.seen ? '<div class="card-flags"><span class="seen-badge">✓ Seen</span></div>' : ''}
+            ${flags ? `<div class="card-flags">${flags}</div>` : ''}
             ${rankingBadges ? `<div class="ranking-badges">${rankingBadges}</div>` : ''}
             ${streamingBadges ? `<div class="streaming-badges">${streamingBadges}</div>` : ''}
             <div class="card-actions">
-              <button class="btn btn-small ${film.seen ? 'btn-success' : 'btn-secondary'}" onclick="toggleFilmSeen('${filmIdJs}')">${film.seen ? 'Seen' : 'Mark Seen'}</button>
-              <button class="btn btn-small ${film.in_library ? 'btn-success' : 'btn-secondary'}" onclick="toggleFilmLibrary('${filmIdJs}')">${film.in_library ? 'In Library' : 'Add to Library'}</button>
-              ${film.external_id ? `<button class="btn-refresh" data-refresh-id="${escapeHtml(film.id)}" onclick="refreshFilmSources('${filmIdJs}')" title="Refresh streaming sources">↻</button>` : ''}
-              <button class="btn-remove" onclick="removeMedia('${filmIdJs}', 'films')" title="Remove">&times;</button>
+              <button class="btn btn-small ${film.seen ? 'btn-success' : 'btn-secondary'}" data-action="toggle-seen" data-item-id="${itemIdAttr}">${film.seen ? 'Seen' : 'Mark Seen'}</button>
+              <button class="btn btn-small ${film.in_library ? 'btn-success' : 'btn-secondary'}" data-action="toggle-library" data-item-id="${itemIdAttr}">${film.in_library ? 'In Library' : 'Add to Library'}</button>
+              ${film.external_id ? `<button class="btn-refresh" data-refresh-id="${itemIdAttr}" data-action="refresh-sources" data-item-id="${itemIdAttr}" title="Refresh streaming sources">↻</button>` : ''}
+              <button class="btn-remove" data-action="remove-media" data-item-id="${itemIdAttr}" data-tab="films" title="Remove">&times;</button>
             </div>
           </div>
         </div>
@@ -1447,11 +1593,11 @@ async function refreshFilmSources(filmId) {
 
   const watchmodeKey = localStorage.getItem('watchmode_key');
   if (!watchmodeKey) {
-    alert('Watchmode API key not configured');
+    showAlertDialog('Watchmode API key not configured');
     return;
   }
 
-  const btn = document.querySelector(`[data-refresh-id="${filmId}"]`);
+  const btn = document.querySelector(`[data-refresh-id="${CSS.escape(filmId)}"]`);
   if (btn) {
     btn.disabled = true;
     btn.textContent = '...';
@@ -1483,14 +1629,14 @@ async function refreshFilmSources(filmId) {
         const details = await detailsRes.json();
         const wmType = (details.type || '').toLowerCase();
         film.media_type = (wmType.includes('tv_series') || wmType.includes('tv_miniseries') || wmType === 'tv_special') ? 'tv' : 'movie';
-      } catch (e) { /* ignore parse errors */ }
+      } catch { /* ignore parse errors */ }
     }
 
     await saveItem(film);
     renderFilms();
   } catch (error) {
     console.error('Failed to refresh sources:', error);
-    alert('Failed to refresh streaming sources: ' + error.message);
+    showAlertDialog('Failed to refresh streaming sources: ' + error.message);
     if (btn) {
       btn.disabled = false;
       btn.textContent = '↻';
@@ -1498,73 +1644,27 @@ async function refreshFilmSources(filmId) {
   }
 }
 
-async function toggleFilmLibrary(id) {
+// Optimistic toggle for boolean film fields (seen / in_library): flip and
+// render immediately, roll back if the save fails.
+async function toggleFilmFlag(id, field) {
   const film = mediaList.find(m => m.id === id);
   if (!film) return;
 
-  film.in_library = !film.in_library;
-  await saveItem(film);
+  film[field] = !film[field];
   renderFilms();
-}
 
-async function toggleFilmSeen(id) {
-  const film = mediaList.find(m => m.id === id);
-  if (!film) return;
-
-  film.seen = !film.seen;
-  await saveItem(film);
-  renderFilms();
+  try {
+    await saveItem(film);
+  } catch (error) {
+    film[field] = !film[field];
+    renderFilms();
+    showAlertDialog('Failed to save: ' + error.message);
+  }
 }
 
 // ============================================================================
 // Film Rankings Module
 // ============================================================================
-
-function buildRankingIndex() {
-  rankingIndexByImdb = new Map();
-  rankingIndexByTitle = new Map();
-  filmRankings.forEach(entry => {
-    if (entry.imdb_id) {
-      const key = entry.imdb_id.trim().toLowerCase();
-      if (!rankingIndexByImdb.has(key)) rankingIndexByImdb.set(key, []);
-      rankingIndexByImdb.get(key).push(entry);
-    }
-    const titleKey = normalizeTitle(entry.title);
-    if (titleKey) {
-      if (!rankingIndexByTitle.has(titleKey)) rankingIndexByTitle.set(titleKey, []);
-      rankingIndexByTitle.get(titleKey).push(entry);
-    }
-  });
-}
-
-// Sources often disagree by a year on release dates, so allow ±1
-function rankingYearsCompatible(a, b) {
-  if (!a || !b) return true;
-  return Math.abs(a - b) <= 1;
-}
-
-// Returns at most one ranking entry per list for a film. IMDb ID matches win;
-// otherwise fall back to normalized title + year.
-function getFilmRankings(film) {
-  if (filmRankings.length === 0) return [];
-
-  const byList = new Map();
-  const consider = entry => {
-    if (!byList.has(entry.list_name)) byList.set(entry.list_name, entry);
-  };
-
-  const filmImdb = (film.imdb_id || '').trim().toLowerCase();
-  if (filmImdb) {
-    (rankingIndexByImdb.get(filmImdb) || []).forEach(consider);
-  }
-
-  (rankingIndexByTitle.get(normalizeTitle(film.title)) || [])
-    .filter(e => !(e.imdb_id && filmImdb && e.imdb_id.toLowerCase() !== filmImdb))
-    .filter(e => rankingYearsCompatible(e.year, film.year))
-    .forEach(consider);
-
-  return Array.from(byList.values()).sort((a, b) => a.short_label.localeCompare(b.short_label));
-}
 
 function countRankingMatches(listName) {
   return mediaList.filter(m =>
@@ -1583,125 +1683,6 @@ function populateRankingFilter() {
   if (names.includes(current)) filter.value = current;
 }
 
-// Parses CSV/TSV text into rows of fields, handling quoted fields
-function parseDelimitedRows(text) {
-  const newlineIndex = text.indexOf('\n');
-  const firstLine = newlineIndex >= 0 ? text.slice(0, newlineIndex) : text;
-  const delimiter = [',', '\t', ';'].reduce((best, d) =>
-    firstLine.split(d).length > firstLine.split(best).length ? d : best);
-
-  const rows = [];
-  let row = [];
-  let field = '';
-  let inQuotes = false;
-
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i];
-    if (inQuotes) {
-      if (char === '"') {
-        if (text[i + 1] === '"') { field += '"'; i++; }
-        else inQuotes = false;
-      } else {
-        field += char;
-      }
-    } else if (char === '"') {
-      inQuotes = true;
-    } else if (char === delimiter) {
-      row.push(field);
-      field = '';
-    } else if (char === '\n' || char === '\r') {
-      if (char === '\r' && text[i + 1] === '\n') i++;
-      row.push(field);
-      if (row.some(f => f.trim() !== '')) rows.push(row);
-      row = [];
-      field = '';
-    } else {
-      field += char;
-    }
-  }
-  row.push(field);
-  if (row.some(f => f.trim() !== '')) rows.push(row);
-
-  return rows;
-}
-
-// Figures out which column is which, with or without a header row
-function mapRankingColumns(rows) {
-  const header = rows[0].map(c => c.trim().toLowerCase());
-  const findCol = names => header.findIndex(h => names.some(n => h === n || h.includes(n)));
-
-  const headerTitle = findCol(['title', 'film', 'movie', 'name']);
-  if (headerTitle >= 0) {
-    return {
-      hasHeader: true,
-      title: headerTitle,
-      rank: findCol(['rank', 'position', 'pos', 'no.', '#']),
-      year: findCol(['year', 'release']),
-      imdb: findCol(['imdb'])
-    };
-  }
-
-  // No header: classify columns by sampling values
-  const sample = rows.slice(0, 25);
-  const colCount = rows[0].length;
-  const stats = [];
-  for (let c = 0; c < colCount; c++) {
-    let imdb = 0, ints = 0, yearish = 0, filled = 0;
-    sample.forEach(r => {
-      const v = (r[c] || '').trim();
-      if (!v) return;
-      filled++;
-      if (/^tt\d{5,}$/i.test(v)) imdb++;
-      if (/^#?\d+\.?$/.test(v)) {
-        ints++;
-        const n = parseInt(v.replace(/\D/g, ''), 10);
-        if (n >= 1880 && n <= 2100) yearish++;
-      }
-    });
-    stats.push({
-      imdb: filled > 0 && imdb / filled > 0.8,
-      int: filled > 0 && ints / filled > 0.8,
-      yearish: filled > 0 && yearish / filled > 0.8
-    });
-  }
-
-  const intCols = stats.map((s, c) => (s.int && !s.imdb ? c : -1)).filter(c => c >= 0);
-  const year = intCols.find(c => stats[c].yearish);
-  const rank = intCols.find(c => c !== year);
-  return {
-    hasHeader: false,
-    title: stats.findIndex(s => !s.int && !s.imdb),
-    rank: rank === undefined ? -1 : rank,
-    year: year === undefined ? -1 : year,
-    imdb: stats.findIndex(s => s.imdb)
-  };
-}
-
-function parseRankingCsv(text) {
-  const rows = parseDelimitedRows(text);
-  if (rows.length === 0) return [];
-
-  const cols = mapRankingColumns(rows);
-  if (cols.title < 0) {
-    throw new Error('Could not find a title column. Add a header row like "rank,title,year".');
-  }
-
-  const dataRows = cols.hasHeader ? rows.slice(1) : rows;
-  return dataRows.map(row => {
-    const title = (row[cols.title] || '').trim();
-    if (!title) return null;
-    const rankDigits = cols.rank >= 0 ? (row[cols.rank] || '').replace(/\D/g, '') : '';
-    const yearMatch = cols.year >= 0 ? (row[cols.year] || '').match(/(18|19|20)\d{2}/) : null;
-    const imdbRaw = cols.imdb >= 0 ? (row[cols.imdb] || '').trim() : '';
-    return {
-      title,
-      rank: rankDigits ? parseInt(rankDigits, 10) : null,
-      year: yearMatch ? parseInt(yearMatch[0], 10) : null,
-      imdb_id: /^tt\d+$/i.test(imdbRaw) ? imdbRaw.toLowerCase() : null
-    };
-  }).filter(Boolean);
-}
-
 async function importRankingCsv(event) {
   const fileInput = event.target;
   const file = fileInput.files[0];
@@ -1713,7 +1694,7 @@ async function importRankingCsv(event) {
   const shortLabel = document.getElementById('ranking-list-label').value.trim();
 
   if (!listName || !shortLabel) {
-    alert('Enter a list name and badge label before importing.');
+    showAlertDialog('Enter a list name and badge label before importing.');
     return;
   }
 
@@ -1723,7 +1704,10 @@ async function importRankingCsv(event) {
     if (entries.length === 0) throw new Error('No entries found in file');
 
     const exists = filmRankings.some(r => r.list_name === listName);
-    if (exists && !confirm(`A list named "${listName}" already exists. Replace it?`)) return;
+    if (exists) {
+      const replace = await showConfirmDialog(`A list named "${listName}" already exists. Replace it?`, 'Replace');
+      if (!replace) return;
+    }
 
     status.textContent = `Importing ${entries.length} entries...`;
 
@@ -1744,7 +1728,7 @@ async function importRankingCsv(event) {
     }
 
     filmRankings = filmRankings.filter(r => r.list_name !== listName).concat(rows);
-    buildRankingIndex();
+    rankingIndex = buildRankingIndex(filmRankings);
     populateRankingFilter();
     populateRankingListsSettings();
     renderFilms();
@@ -1759,7 +1743,7 @@ async function importRankingCsv(event) {
     const hint = (error.message || '').includes('film_rankings')
       ? '\n\nMake sure the film_rankings table exists — see SETUP.md.'
       : '';
-    alert('Import failed: ' + error.message + hint);
+    showAlertDialog('Import failed: ' + error.message + hint);
   }
 }
 
@@ -1780,14 +1764,15 @@ function populateRankingListsSettings() {
     return `
       <span class="tag-item">
         ${escapeHtml(name)} (${escapeHtml(entries[0].short_label)}) — ${ranked ? 'ranked' : 'unranked'}, ${matched}/${entries.length} on your list
-        <button onclick="deleteRankingList('${escapeJs(name)}')" title="Delete list">&times;</button>
+        <button data-action="delete-ranking-list" data-name="${escapeHtml(name)}" title="Delete list">&times;</button>
       </span>
     `;
   }).join('');
 }
 
 async function deleteRankingList(name) {
-  if (!confirm(`Delete the list "${name}" and its badges?`)) return;
+  const ok = await showConfirmDialog(`Delete the list "${name}" and its badges?`, 'Delete');
+  if (!ok) return;
 
   try {
     const { error } = await supabaseClient
@@ -1797,12 +1782,12 @@ async function deleteRankingList(name) {
     if (error) throw error;
 
     filmRankings = filmRankings.filter(r => r.list_name !== name);
-    buildRankingIndex();
+    rankingIndex = buildRankingIndex(filmRankings);
     populateRankingFilter();
     populateRankingListsSettings();
     renderFilms();
   } catch (error) {
-    alert('Failed to delete list: ' + error.message);
+    showAlertDialog('Failed to delete list: ' + error.message);
   }
 }
 
@@ -1835,7 +1820,7 @@ async function searchBooks() {
 
   } catch (error) {
     console.error('Book search error:', error);
-    elements.booksSearchResults.innerHTML = `<p style="color: var(--accent);">Search failed: ${error.message}</p>`;
+    elements.booksSearchResults.innerHTML = `<p style="color: var(--accent);">Search failed: ${escapeHtml(error.message)}</p>`;
   }
 }
 
@@ -1862,7 +1847,7 @@ async function searchOpenLibrary(query) {
       pages: book.number_of_pages_median,
       source: 'openlibrary'
     }));
-  } catch (e) {
+  } catch {
     return [];
   }
 }
@@ -1890,26 +1875,14 @@ async function searchGoogleBooks(query) {
       pages: book.volumeInfo.pageCount,
       source: 'googlebooks'
     }));
-  } catch (e) {
+  } catch {
     return [];
   }
 }
 
-function deduplicateBooks(books) {
-  const seen = new Map();
-  return books.filter(book => {
-    const key = normalizeTitle(book.title) + '|' + normalizeTitle(book.author);
-    if (seen.has(key)) return false;
-    seen.set(key, true);
-    return true;
-  });
-}
-
-function normalizeTitle(str) {
-  return (str || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-}
-
 function displayBookSearchResults(books) {
+  lastResults.books = books;
+
   if (books.length === 0) {
     elements.booksSearchResults.innerHTML = '<p>No books found</p>';
     return;
@@ -1918,21 +1891,21 @@ function displayBookSearchResults(books) {
   const existingIds = new Set(mediaList.filter(m => m.type === 'book').map(m => m.external_id));
 
   elements.booksSearchResults.innerHTML = `
-    <h3>Search Results <button class="close-btn" onclick="this.closest('.search-results').classList.add('hidden')">&times;</button></h3>
-    ${books.map(book => {
+    <h3>Search Results <button class="close-btn" data-action="close-results">&times;</button></h3>
+    ${books.map((book, index) => {
       const isAdded = existingIds.has(book.id);
 
       return `
         <div class="search-result-item">
-          <img src="${book.cover || ''}" alt="${book.title}" onerror="this.style.display='none'">
+          <img src="${escapeHtml(book.cover || '')}" alt="${escapeHtml(book.title)}" onerror="this.style.display='none'">
           <div class="info">
-            <div class="title">${book.title}</div>
-            <div class="meta">${book.author} ${book.year ? `(${book.year})` : ''}</div>
+            <div class="title">${escapeHtml(book.title)}</div>
+            <div class="meta">${escapeHtml(book.author)} ${book.year ? `(${book.year})` : ''}</div>
           </div>
           <div class="actions">
             ${isAdded
-              ? `<span class="added-indicator" onclick="scrollToItem('book:${escapeJs(book.source)}:${escapeJs(book.id)}')" title="Jump to item">Added</span>`
-              : `<button class="btn btn-small btn-success" onclick="addBook('${escapeJs(book.id)}', '${escapeJs(book.title)}', '${escapeJs(book.author)}', ${book.year || 'null'}, '${escapeJs(book.cover || '')}', ${book.pages || 'null'}, '${escapeJs(book.source)}')">Add</button>`
+              ? `<span class="added-indicator" data-action="jump-to" data-item-id="book:${escapeHtml(book.source)}:${escapeHtml(book.id)}" title="Jump to item">Added</span>`
+              : `<button class="btn btn-small btn-success" data-action="add-book" data-index="${index}">Add</button>`
             }
           </div>
         </div>
@@ -1941,16 +1914,18 @@ function displayBookSearchResults(books) {
   `;
 }
 
-async function addBook(externalId, title, author, year, cover, pages, source) {
-  const book = {
-    id: `book:${source}:${externalId}`,
+async function addBook(book) {
+  if (!book) return;
+
+  const item = {
+    id: `book:${book.source}:${book.id}`,
     type: 'book',
-    title,
-    creator: author,
-    year,
-    image_url: cover || null,
-    external_id: externalId,
-    pages,
+    title: book.title,
+    creator: book.author,
+    year: book.year || null,
+    image_url: book.cover || null,
+    external_id: book.id,
+    pages: book.pages || null,
     status: 'want',
     is_fiction: null,
     tags: [],
@@ -1963,11 +1938,12 @@ async function addBook(externalId, title, author, year, cover, pages, source) {
   };
 
   try {
-    await saveItem(book);
+    await saveItem(item);
     renderBooks();
-    searchBooks(); // Refresh to show "Added"
+    // Re-render cached results so the button flips to "Added" (no new API call)
+    displayBookSearchResults(lastResults.books);
   } catch (error) {
-    alert('Failed to add book: ' + error.message);
+    showAlertDialog('Failed to add book: ' + error.message);
   }
 }
 
@@ -2006,14 +1982,9 @@ function renderBooks() {
     books = books.filter(b => b.status !== 'read');
   }
 
-  // Currently reading section
-  let currentlyReading = mediaList.filter(m => m.type === 'book' && m.status === 'reading');
-  if (filterQuery) {
-    currentlyReading = currentlyReading.filter(b =>
-      b.title.toLowerCase().includes(filterQuery) ||
-      (b.creator || '').toLowerCase().includes(filterQuery)
-    );
-  }
+  // Currently reading section (from the same filtered set, so the type/tag
+  // filters apply to it too)
+  const currentlyReading = books.filter(b => b.status === 'reading');
   if (currentlyReading.length > 0 && !statusFilter) {
     elements.booksCurrentlyReading.classList.remove('hidden');
     elements.booksCurrentlyReading.innerHTML = `
@@ -2041,12 +2012,14 @@ function renderBooks() {
 
   // Group by selected sort method
   const sortBy = elements.booksSort.value;
-  const grouped = sortBy === 'title'
-    ? groupByTitle(books)
-    : groupByYear(books);
+  const grouped = sortBy === 'added'
+    ? groupByDateAdded(books)
+    : sortBy === 'title'
+      ? groupByTitle(books)
+      : groupByYear(books);
 
   elements.booksList.innerHTML = grouped.map(({ year, items }) => `
-    <div class="year-header">${year || 'Unknown Year'}</div>
+    <div class="year-header">${escapeHtml(String(year || 'Unknown Year'))}</div>
     ${items.map(book => renderBookCard(book)).join('')}
   `).join('');
 }
@@ -2058,12 +2031,13 @@ function renderBookCard(book) {
   const titleText = escapeHtml(book.title);
   const creatorText = escapeHtml(book.creator);
   const amazonUrl = escapeHtml(buildAmazonBookUrl(book.title, book.creator));
+  const itemIdAttr = escapeHtml(book.id);
 
   return `
-    <div class="media-card book-card" data-item-id="${book.id}">
-      <button class="poster-button" onclick="openBookModal('${book.id}')" title="View details">
+    <div class="media-card book-card" data-item-id="${itemIdAttr}">
+      <button class="poster-button" data-action="open-book-modal" data-item-id="${itemIdAttr}" title="View details">
         ${book.image_url
-          ? `<img class="poster" src="${book.image_url}" alt="${book.title}">`
+          ? `<img class="poster" src="${escapeHtml(book.image_url)}" alt="${titleText}">`
           : '<div class="poster-placeholder">📚</div>'
         }
       </button>
@@ -2078,9 +2052,10 @@ function renderBookCard(book) {
         <div class="card-badges">
           <span class="status-badge ${statusClass}">${statusLabel}</span>
           ${typeLabel ? `<span class="status-badge type-${book.is_fiction ? 'fiction' : 'nonfiction'}">${typeLabel}</span>` : ''}
+          ${book.rating ? `<span class="rating-badge">★ ${book.rating}</span>` : ''}
         </div>
         <div class="card-actions">
-          <button class="btn-remove" onclick="removeMedia('${escapeJs(book.id)}', 'books')" title="Remove">&times;</button>
+          <button class="btn-remove" data-action="remove-media" data-item-id="${itemIdAttr}" data-tab="books" title="Remove">&times;</button>
         </div>
       </div>
     </div>
@@ -2091,12 +2066,14 @@ function openBookModal(id) {
   const book = mediaList.find(m => m.id === id);
   if (!book) return;
 
+  const idAttr = escapeHtml(id);
+
   document.getElementById('book-modal-title').textContent = book.title;
   document.getElementById('book-modal-body').innerHTML = `
     <div class="book-detail-grid">
       <div class="book-detail-row">
         <label>Status</label>
-        <select id="book-status" onchange="updateBookField('${escapeJs(id)}', 'status', this.value)">
+        <select data-action="book-field" data-field="status" data-item-id="${idAttr}">
           <option value="want" ${book.status === 'want' ? 'selected' : ''}>Want to Read</option>
           <option value="reading" ${book.status === 'reading' ? 'selected' : ''}>Currently Reading</option>
           <option value="read" ${book.status === 'read' ? 'selected' : ''}>Read</option>
@@ -2104,7 +2081,7 @@ function openBookModal(id) {
       </div>
       <div class="book-detail-row">
         <label>Type</label>
-        <select id="book-type" onchange="updateBookField('${escapeJs(id)}', 'is_fiction', this.value === 'true' ? true : this.value === 'false' ? false : null)">
+        <select data-action="book-field" data-field="is_fiction" data-item-id="${idAttr}">
           <option value="" ${book.is_fiction === null ? 'selected' : ''}>Not Set</option>
           <option value="true" ${book.is_fiction === true ? 'selected' : ''}>Fiction</option>
           <option value="false" ${book.is_fiction === false ? 'selected' : ''}>Nonfiction</option>
@@ -2112,42 +2089,46 @@ function openBookModal(id) {
       </div>
       <div class="book-detail-row">
         <label>Recommended By</label>
-        <input type="text" value="${escapeHtml(book.recommended_by || '')}" onchange="updateBookField('${escapeJs(id)}', 'recommended_by', this.value)">
+        <input type="text" value="${escapeHtml(book.recommended_by || '')}" data-action="book-field" data-field="recommended_by" data-item-id="${idAttr}">
       </div>
       <div class="book-detail-row">
         <label>Formats Owned</label>
         <div>
           <label class="checkbox-label" style="display: inline-flex; margin-right: 1rem;">
-            <input type="checkbox" ${book.has_audiobook ? 'checked' : ''} onchange="updateBookField('${escapeJs(id)}', 'has_audiobook', this.checked)"> Audiobook
+            <input type="checkbox" ${book.has_audiobook ? 'checked' : ''} data-action="book-field" data-field="has_audiobook" data-item-id="${idAttr}"> Audiobook
           </label>
           <label class="checkbox-label" style="display: inline-flex; margin-right: 1rem;">
-            <input type="checkbox" ${book.has_paperbook ? 'checked' : ''} onchange="updateBookField('${escapeJs(id)}', 'has_paperbook', this.checked)"> Paperback
+            <input type="checkbox" ${book.has_paperbook ? 'checked' : ''} data-action="book-field" data-field="has_paperbook" data-item-id="${idAttr}"> Paperback
           </label>
           <label class="checkbox-label" style="display: inline-flex;">
-            <input type="checkbox" ${book.has_ebook ? 'checked' : ''} onchange="updateBookField('${escapeJs(id)}', 'has_ebook', this.checked)"> Ebook
+            <input type="checkbox" ${book.has_ebook ? 'checked' : ''} data-action="book-field" data-field="has_ebook" data-item-id="${idAttr}"> Ebook
           </label>
         </div>
       </div>
       <div class="book-detail-row">
+        <label>Rating</label>
+        ${ratingSelectHtml(book, 'book-field', idAttr)}
+      </div>
+      <div class="book-detail-row">
         <label>Tags</label>
         <div>
-          <div class="book-tags-container" id="book-tags-${id}">
+          <div class="book-tags-container">
             ${(book.tags || []).map(tag => `
-              <span class="book-tag">${escapeHtml(tag)} <button onclick="removeBookTag('${escapeJs(id)}', '${escapeJs(tag)}')">&times;</button></span>
+              <span class="book-tag">${escapeHtml(tag)} <button data-action="remove-book-tag" data-item-id="${idAttr}" data-tag="${escapeHtml(tag)}">&times;</button></span>
             `).join('')}
           </div>
           <div style="margin-top: 0.5rem; display: flex; gap: 0.5rem;">
-            <input type="text" id="new-tag-${id}" list="all-tags-datalist" placeholder="Add tag..." style="flex: 1;" onkeypress="if(event.key==='Enter') addBookTag('${escapeJs(id)}')">
+            <input type="text" data-action="new-tag-input" data-item-id="${idAttr}" list="all-tags-datalist" placeholder="Add tag..." style="flex: 1;">
             <datalist id="all-tags-datalist">
               ${allTags.map(tag => `<option value="${escapeHtml(tag)}">`).join('')}
             </datalist>
-            <button class="btn btn-small" onclick="addBookTag('${escapeJs(id)}')">Add</button>
+            <button class="btn btn-small" data-action="add-book-tag" data-item-id="${idAttr}">Add</button>
           </div>
         </div>
       </div>
       <div class="book-detail-row" style="align-items: flex-start;">
         <label>Notes</label>
-        <textarea id="book-notes-${id}" onchange="updateBookField('${escapeJs(id)}', 'notes', this.value)">${escapeHtml(book.notes || '')}</textarea>
+        <textarea data-action="book-field" data-field="notes" data-item-id="${idAttr}">${escapeHtml(book.notes || '')}</textarea>
       </div>
     </div>
   `;
@@ -2159,6 +2140,7 @@ async function updateBookField(id, field, value) {
   const book = mediaList.find(m => m.id === id);
   if (!book) return;
 
+  const previous = book[field];
   book[field] = value;
 
   // Update dates based on status
@@ -2170,12 +2152,19 @@ async function updateBookField(id, field, value) {
     }
   }
 
-  await saveItem(book);
-  renderBooks();
+  try {
+    await saveItem(book);
+    renderBooks();
+  } catch (error) {
+    book[field] = previous;
+    renderBooks();
+    showSaveFieldError(field, error);
+  }
 }
 
 async function addBookTag(id) {
-  const input = document.getElementById(`new-tag-${id}`);
+  const input = document.querySelector('#book-modal input[data-action="new-tag-input"]');
+  if (!input) return;
   const tag = input.value.trim();
   if (!tag) return;
 
@@ -2212,153 +2201,95 @@ async function removeBookTag(id, tag) {
 }
 
 // ============================================================================
-// Shared Utilities
+// Media details modal (films & albums): rating + notes
 // ============================================================================
 
-function stripLeadingArticle(title) {
-  return (title || '').replace(/^(the|an|a)\s+/i, '').trim();
+function ratingSelectHtml(item, action, idAttr) {
+  const options = ['<option value="">Not Rated</option>'];
+  for (let i = 10; i >= 1; i--) {
+    options.push(`<option value="${i}" ${item.rating === i ? 'selected' : ''}>${'★'.repeat(Math.round(i / 2)) || '★'} ${i}/10</option>`);
+  }
+  return `<select data-action="${action}" data-field="rating" data-item-id="${idAttr}">${options.join('')}</select>`;
 }
 
-function compareByTitle(a, b) {
-  const titleA = stripLeadingArticle(a.title || a.name || '');
-  const titleB = stripLeadingArticle(b.title || b.name || '');
-  const primary = titleA.localeCompare(titleB, undefined, { sensitivity: 'base' });
-  if (primary !== 0) return primary;
-  const fullA = (a.title || a.name || '');
-  const fullB = (b.title || b.name || '');
-  const secondary = fullA.localeCompare(fullB, undefined, { sensitivity: 'base' });
-  if (secondary !== 0) return secondary;
-  return (a.id || '').toString().localeCompare((b.id || '').toString());
+function openMediaModal(id) {
+  const item = mediaList.find(m => m.id === id);
+  if (!item) return;
+
+  const idAttr = escapeHtml(id);
+  const metaParts = [
+    item.creator ? escapeHtml(item.creator) : '',
+    item.year ? String(item.year) : '',
+    item.runtime ? formatRuntime(item.runtime) : '',
+  ].filter(Boolean).join(' · ');
+
+  const filmExtras = item.type === 'film' ? `
+    <div class="book-detail-row">
+      <label>Watched</label>
+      <div>
+        <label class="checkbox-label" style="display: inline-flex; margin-right: 1rem;">
+          <input type="checkbox" ${item.seen ? 'checked' : ''} data-action="media-field" data-field="seen" data-item-id="${idAttr}"> Seen
+        </label>
+        <label class="checkbox-label" style="display: inline-flex;">
+          <input type="checkbox" ${item.in_library ? 'checked' : ''} data-action="media-field" data-field="in_library" data-item-id="${idAttr}"> In Library
+        </label>
+      </div>
+    </div>
+    ${item.awards ? `<div class="book-detail-row"><label>Awards</label><div>${escapeHtml(item.awards)}</div></div>` : ''}
+    ${item.metascore ? `<div class="book-detail-row"><label>Metascore</label><div>${item.metascore}</div></div>` : ''}
+  ` : '';
+
+  document.getElementById('film-modal-title').textContent = item.title;
+  document.getElementById('film-modal-body').innerHTML = `
+    <div class="book-detail-grid">
+      ${metaParts ? `<div class="book-detail-row"><label>Info</label><div>${metaParts}</div></div>` : ''}
+      ${filmExtras}
+      <div class="book-detail-row">
+        <label>Rating</label>
+        ${ratingSelectHtml(item, 'media-field', idAttr)}
+      </div>
+      <div class="book-detail-row" style="align-items: flex-start;">
+        <label>Notes</label>
+        <textarea data-action="media-field" data-field="notes" data-item-id="${idAttr}" placeholder="Your thoughts...">${escapeHtml(item.notes || '')}</textarea>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('film-modal').classList.remove('hidden');
 }
 
-function compareByCreator(a, b) {
-  const creatorA = stripLeadingArticle(a.creator || a.artist || '');
-  const creatorB = stripLeadingArticle(b.creator || b.artist || '');
-  const primary = creatorA.localeCompare(creatorB, undefined, { sensitivity: 'base' });
-  if (primary !== 0) return primary;
-  return compareByTitle(a, b);
+async function updateMediaField(id, field, value) {
+  const item = mediaList.find(m => m.id === id);
+  if (!item) return;
+
+  const previous = item[field];
+  item[field] = value;
+
+  try {
+    await saveItem(item);
+    if (item.type === 'film') renderFilms();
+    else if (item.type === 'album') renderMusic();
+    else renderBooks();
+  } catch (error) {
+    item[field] = previous;
+    if (item.type === 'film') renderFilms();
+    else if (item.type === 'album') renderMusic();
+    else renderBooks();
+    showSaveFieldError(field, error);
+  }
 }
 
-function formatRuntime(minutes) {
-  const total = parseInt(minutes, 10);
-  if (!Number.isFinite(total) || total <= 0) return '';
-  return `${total} min`;
+function showSaveFieldError(field, error) {
+  let message = 'Failed to save: ' + error.message;
+  if (field === 'rating' && /column|rating/i.test(error.message || '')) {
+    message += '\n\nIf you created your database before ratings existed, run this in the Supabase SQL editor:\nALTER TABLE medialist ADD COLUMN IF NOT EXISTS rating INTEGER;';
+  }
+  showAlertDialog(message);
 }
 
-function groupByYear(items, compareFn = compareByTitle) {
-  const groups = new Map();
-
-  items.forEach(item => {
-    const year = item.year || 'Unknown';
-    if (!groups.has(year)) {
-      groups.set(year, []);
-    }
-    groups.get(year).push(item);
-  });
-
-  // Sort by year descending (newest first)
-  return Array.from(groups.entries())
-    .sort((a, b) => {
-      if (a[0] === 'Unknown') return 1;
-      if (b[0] === 'Unknown') return -1;
-      return b[0] - a[0];
-    })
-    .map(([year, items]) => {
-      items.sort(compareFn);
-      return { year, items };
-    });
-}
-
-function groupByTitle(items, compareFn = compareByTitle) {
-  const groups = new Map();
-
-  items.forEach(item => {
-    const title = item.title || item.name || '';
-    const strippedTitle = stripLeadingArticle(title);
-    const firstChar = strippedTitle.charAt(0).toUpperCase();
-    const letter = /[A-Z]/.test(firstChar) ? firstChar : '#';
-
-    if (!groups.has(letter)) {
-      groups.set(letter, []);
-    }
-    groups.get(letter).push(item);
-  });
-
-  // Sort by letter
-  return Array.from(groups.entries())
-    .sort((a, b) => {
-      if (a[0] === '#') return 1;
-      if (b[0] === '#') return -1;
-      return a[0].localeCompare(b[0]);
-    })
-    .map(([letter, items]) => {
-      items.sort(compareFn);
-      return { year: letter, items };
-    });
-}
-
-function debounce(fn, delay) {
-  let timer;
-  return (...args) => {
-    clearTimeout(timer);
-    timer = setTimeout(() => fn(...args), delay);
-  };
-}
-
-function escapeHtml(str) {
-  if (!str) return '';
-  return str.replace(/[&<>"']/g, char => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;'
-  }[char]));
-}
-
-function escapeJs(str) {
-  if (!str) return '';
-  return str.replace(/[\\']/g, '\\$&').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
-}
-
-function buildAmazonBookUrl(title, author) {
-  const query = [title, author].filter(Boolean).join(' ').trim();
-  return `https://www.amazon.com/s?k=${encodeURIComponent(query)}&i=stripbooks`;
-}
-
-function getSpotifyAlbumId(spotifyId, spotifyUrl) {
-  if (spotifyId) return spotifyId;
-  if (!spotifyUrl) return '';
-  const match = spotifyUrl.match(/spotify\.com\/album\/([a-zA-Z0-9]+)/);
-  return match ? match[1] : '';
-}
-
-function buildSpotifyAppUrl(spotifyId, spotifyUrl) {
-  const id = getSpotifyAlbumId(spotifyId, spotifyUrl);
-  return id ? `spotify:album:${id}` : 'spotify:';
-}
-
-function buildSpotifyWebUrl(spotifyId, spotifyUrl) {
-  const id = getSpotifyAlbumId(spotifyId, spotifyUrl);
-  if (spotifyUrl) return spotifyUrl;
-  return id ? `https://open.spotify.com/album/${id}` : 'https://open.spotify.com/';
-}
-
-function openSpotifyLink(spotifyId, spotifyUrl) {
-  const appUrl = buildSpotifyAppUrl(spotifyId, spotifyUrl);
-  const webUrl = buildSpotifyWebUrl(spotifyId, spotifyUrl);
-  const start = Date.now();
-
-  window.location = appUrl;
-
-  setTimeout(() => {
-    if (document.visibilityState === 'visible' && Date.now() - start < 1500) {
-      window.open(webUrl, '_blank');
-    }
-  }, 900);
-
-  return false;
-}
+// ============================================================================
+// Shared Utilities
+// ============================================================================
 
 function scrollToItem(itemId) {
   const card = document.querySelector(`.media-card[data-item-id="${CSS.escape(itemId)}"]`);
@@ -2369,94 +2300,102 @@ function scrollToItem(itemId) {
   }
 }
 
-function formatServiceName(name) {
-  const renames = {
-    'Max': 'HBO Max',
-    'MAX': 'HBO Max',
-    'Max Amazon Channel': 'HBO Max',
-    'HBO': 'HBO Max',
-  };
-  return renames[name] || name;
+function openSpotifyLink(spotifyId, webUrl) {
+  const appUrl = buildSpotifyAppUrl(spotifyId, webUrl);
+  const fallbackUrl = webUrl || buildSpotifyWebUrl(spotifyId, webUrl);
+  const start = Date.now();
+
+  window.location = appUrl;
+
+  setTimeout(() => {
+    if (document.visibilityState === 'visible' && Date.now() - start < 1500) {
+      window.open(fallbackUrl, '_blank');
+    }
+  }, 900);
 }
 
-function buildStreamingUrl(film, source) {
-  const serviceName = (source?.name || source?.source_name || '').toLowerCase();
-  if (serviceName.includes('kanopy')) {
-    const baseUrl = 'https://www.kanopy.com/en/multcolib/video/';
-    const candidates = [source?.web_url, source?.link, source?.url].filter(Boolean);
-    let videoId = source?.video_id || source?.videoId || '';
+async function removeMedia(id, tab) {
+  const ok = await showConfirmDialog('Remove this item from your list?', 'Remove');
+  if (!ok) return;
 
-    if (!videoId) {
-      for (const candidate of candidates) {
-        const match = candidate.match(/\/video\/(\d+)/) || candidate.match(/movie-(\d+)/);
-        if (match) {
-          videoId = match[1];
-          break;
-        }
-      }
-    }
-
-    if (videoId) {
-      return `${baseUrl}${videoId}`;
-    }
-
-    const title = (film && film.title) ? film.title : '';
-    if (title) {
-      return `https://www.kanopy.com/en/search?query=${encodeURIComponent(title)}`;
-    }
-    return 'https://www.kanopy.com/en/';
+  try {
+    await deleteItem(id);
+    if (tab === 'music') renderMusic();
+    else if (tab === 'films') renderFilms();
+    else if (tab === 'books') renderBooks();
+  } catch (error) {
+    showAlertDialog('Failed to remove: ' + error.message);
   }
-  return source?.web_url || source?.link || '';
 }
 
-function removeMedia(id, tab) {
-  showConfirmDialog('Remove this item from your list?', async () => {
-    try {
-      await deleteItem(id);
-      if (tab === 'music') renderMusic();
-      else if (tab === 'films') renderFilms();
-      else if (tab === 'books') renderBooks();
-    } catch (error) {
-      showConfirmDialog('Failed to remove: ' + error.message);
-    }
+// ============================================================================
+// Dialogs (replaces native alert/confirm; message set via textContent)
+// ============================================================================
+
+function showDialog(message, buttons) {
+  return new Promise(resolve => {
+    const existing = document.getElementById('app-dialog');
+    if (existing) existing.remove();
+
+    const overlay = document.createElement('div');
+    overlay.id = 'app-dialog';
+    overlay.className = 'modal';
+
+    const content = document.createElement('div');
+    content.className = 'modal-content';
+    content.style.maxWidth = '420px';
+
+    const body = document.createElement('div');
+    body.className = 'modal-body';
+    body.style.cssText = 'text-align: center; padding: 2rem;';
+
+    const text = document.createElement('p');
+    text.style.cssText = 'margin-bottom: 1.5rem; font-size: 1.05rem; white-space: pre-wrap; overflow-wrap: anywhere;';
+    text.textContent = message;
+
+    const row = document.createElement('div');
+    row.style.cssText = 'display: flex; gap: 1rem; justify-content: center; flex-wrap: wrap;';
+
+    const done = value => {
+      document.removeEventListener('keydown', onKeydown);
+      overlay.remove();
+      resolve(value);
+    };
+    const onKeydown = e => {
+      if (e.key === 'Escape') done(null);
+    };
+
+    buttons.forEach(btn => {
+      const b = document.createElement('button');
+      b.className = btn.secondary ? 'btn btn-secondary' : 'btn';
+      b.textContent = btn.label;
+      b.addEventListener('click', () => done(btn.value));
+      row.appendChild(b);
+    });
+
+    overlay.addEventListener('click', e => {
+      if (e.target === overlay) done(null);
+    });
+    document.addEventListener('keydown', onKeydown);
+
+    body.appendChild(text);
+    body.appendChild(row);
+    content.appendChild(body);
+    overlay.appendChild(content);
+    document.body.appendChild(overlay);
   });
 }
 
-function showConfirmDialog(message, onConfirm) {
-  // Remove any existing dialog
-  const existing = document.getElementById('confirm-dialog');
-  if (existing) existing.remove();
+function showAlertDialog(message) {
+  return showDialog(message, [{ label: 'OK', value: true }]);
+}
 
-  const dialog = document.createElement('div');
-  dialog.id = 'confirm-dialog';
-  dialog.className = 'modal';
-  dialog.innerHTML = `
-    <div class="modal-content" style="max-width: 400px;">
-      <div class="modal-body" style="text-align: center; padding: 2rem;">
-        <p style="margin-bottom: 1.5rem; font-size: 1.1rem;">${message}</p>
-        <div style="display: flex; gap: 1rem; justify-content: center;">
-          ${onConfirm ? `
-            <button class="btn btn-secondary" id="confirm-cancel">Cancel</button>
-            <button class="btn" id="confirm-ok">Remove</button>
-          ` : `
-            <button class="btn" id="confirm-ok">OK</button>
-          `}
-        </div>
-      </div>
-    </div>
-  `;
-  document.body.appendChild(dialog);
-
-  dialog.addEventListener('click', e => {
-    if (e.target === dialog || e.target.id === 'confirm-cancel') {
-      dialog.remove();
-    }
-  });
-
-  document.getElementById('confirm-ok').addEventListener('click', () => {
-    dialog.remove();
-    if (onConfirm) onConfirm();
-  });
+async function showConfirmDialog(message, confirmLabel = 'OK') {
+  const result = await showDialog(message, [
+    { label: 'Cancel', value: false, secondary: true },
+    { label: confirmLabel, value: true },
+  ]);
+  return result === true;
 }
 
 // ============================================================================
@@ -2476,7 +2415,7 @@ function openSettings() {
   // Populate tags
   const tagsList = document.getElementById('book-tags-list');
   tagsList.innerHTML = allTags.map(tag => `
-    <span class="tag-item">${escapeHtml(tag)} <button onclick="deleteGlobalTag('${escapeJs(tag)}')">&times;</button></span>
+    <span class="tag-item">${escapeHtml(tag)} <button data-action="delete-global-tag" data-tag="${escapeHtml(tag)}">&times;</button></span>
   `).join('') || '<p style="color: var(--text-secondary)">No tags yet</p>';
 
   // Populate display options
@@ -2496,7 +2435,7 @@ function openSettings() {
   elements.settingsModal.classList.remove('hidden');
 }
 
-function saveSettings() {
+async function saveSettings() {
   localStorage.setItem('supabase_url', document.getElementById('settings-supabase-url').value.trim());
   localStorage.setItem('supabase_key', document.getElementById('settings-supabase-key').value.trim());
   localStorage.setItem('spotify_client_id', document.getElementById('settings-spotify-client-id').value.trim());
@@ -2505,23 +2444,29 @@ function saveSettings() {
   localStorage.setItem('omdb_key', document.getElementById('settings-omdb-key').value.trim());
   localStorage.setItem('tmdb_key', document.getElementById('settings-tmdb-key').value.trim());
 
-  alert('Settings saved! Reload to apply changes.');
+  await showAlertDialog('Settings saved. Reloading to apply changes...');
+  location.reload();
 }
 
 async function deleteGlobalTag(tag) {
-  if (!confirm(`Delete tag "${tag}" from all books?`)) return;
+  const ok = await showConfirmDialog(`Delete tag "${tag}" from all books?`, 'Delete');
+  if (!ok) return;
 
-  // Remove from all books
-  const booksWithTag = mediaList.filter(m => m.type === 'book' && (m.tags || []).includes(tag));
-  for (const book of booksWithTag) {
-    book.tags = book.tags.filter(t => t !== tag);
-    await saveItem(book);
+  try {
+    // Remove from all books in one batched save
+    const booksWithTag = mediaList.filter(m => m.type === 'book' && (m.tags || []).includes(tag));
+    booksWithTag.forEach(book => {
+      book.tags = book.tags.filter(t => t !== tag);
+    });
+    await saveItemsBatch(booksWithTag);
+
+    allTags = allTags.filter(t => t !== tag);
+    populateFilters();
+    openSettings(); // Refresh
+    renderBooks();
+  } catch (error) {
+    showAlertDialog('Failed to delete tag: ' + error.message);
   }
-
-  allTags = allTags.filter(t => t !== tag);
-  populateFilters();
-  openSettings(); // Refresh
-  renderBooks();
 }
 
 function exportData() {
@@ -2543,6 +2488,7 @@ function exportData() {
 
 async function importData(event) {
   const file = event.target.files[0];
+  event.target.value = '';
   if (!file) return;
 
   try {
@@ -2553,68 +2499,63 @@ async function importData(event) {
       throw new Error('Invalid data format');
     }
 
-    const replace = confirm('Replace existing data? Click Cancel to merge instead.');
+    const mode = await showDialog(
+      'Replace existing data, or merge new items into your current list?',
+      [
+        { label: 'Cancel', value: null, secondary: true },
+        { label: 'Merge', value: 'merge', secondary: true },
+        { label: 'Replace', value: 'replace' },
+      ]
+    );
+    if (!mode) return;
+    const replace = mode === 'replace';
 
+    // scope: which rows a "replace" wipes ('all', or one type)
+    let items, scope;
     if (data.mediaList) {
-      // Native MediaList format
-      if (replace) {
-        mediaList = data.mediaList;
-      } else {
-        const existingIds = new Set(mediaList.map(m => m.id));
-        data.mediaList.forEach(item => {
-          if (!existingIds.has(item.id)) {
-            mediaList.push(item);
-          }
-        });
-      }
+      items = data.mediaList;
+      scope = 'all';
     } else if (data.readlist) {
-      // Book ReadList format
-      const books = convertBookReadlistFormat(data.readlist);
-      if (replace) {
-        mediaList = mediaList.filter(m => m.type !== 'book').concat(books);
-      } else {
-        const existingIds = new Set(mediaList.map(m => m.id));
-        books.forEach(book => {
-          if (!existingIds.has(book.id)) {
-            mediaList.push(book);
-          }
-        });
-      }
-    } else if (data.watchlist) {
-      // Film Watchlist format
-      const films = convertFilmWatchlistFormat(data.watchlist);
-      if (replace) {
-        mediaList = mediaList.filter(m => m.type !== 'film').concat(films);
-      } else {
-        const existingIds = new Set(mediaList.map(m => m.id));
-        films.forEach(film => {
-          if (!existingIds.has(film.id)) {
-            mediaList.push(film);
-          }
-        });
-      }
+      items = convertBookReadlistFormat(data.readlist);
+      scope = 'book';
+    } else {
+      items = convertFilmWatchlistFormat(data.watchlist);
+      scope = 'film';
     }
 
+    let toSave;
+    if (replace) {
+      // Delete the replaced rows from Supabase too, not just locally
+      let del = supabaseClient.from('medialist').delete();
+      del = scope === 'all' ? del.neq('id', '') : del.eq('type', scope);
+      const { error } = await del;
+      if (error) throw error;
+
+      mediaList = scope === 'all' ? [] : mediaList.filter(m => m.type !== scope);
+      toSave = items;
+    } else {
+      const existingIds = new Set(mediaList.map(m => m.id));
+      toSave = items.filter(item => !existingIds.has(item.id));
+    }
+
+    await saveItemsBatch(toSave);
+    mediaList = mediaList.concat(toSave);
+    resortMediaList();
+
     // Update tags
+    recomputeTags();
     if (data.allTags || data.all_tags) {
       const newTags = data.allTags || data.all_tags || [];
       allTags = [...new Set([...allTags, ...newTags])].sort();
     }
 
-    // Save to Supabase
-    for (const item of mediaList) {
-      await saveItem(item);
-    }
-
-    alert('Import complete!');
     renderAll();
+    showAlertDialog(`Import complete — ${toSave.length} item${toSave.length === 1 ? '' : 's'} ${replace ? 'imported' : 'added'}.`);
 
   } catch (error) {
     console.error('Import error:', error);
-    alert('Import failed: ' + error.message);
+    showAlertDialog('Import failed: ' + error.message);
   }
-
-  event.target.value = '';
 }
 
 function convertBookReadlistFormat(readlist) {
@@ -2662,21 +2603,3 @@ function convertFilmWatchlistFormat(watchlist) {
     date_added: film.lastUpdated ? new Date(film.lastUpdated).toISOString() : new Date().toISOString()
   }));
 }
-
-// Make functions available globally
-window.addAlbum = addAlbum;
-window.addFilm = addFilm;
-window.addFilmFromTmdb = addFilmFromTmdb;
-window.addBook = addBook;
-window.removeMedia = removeMedia;
-window.scrollToItem = scrollToItem;
-window.toggleFilmLibrary = toggleFilmLibrary;
-window.toggleFilmSeen = toggleFilmSeen;
-window.refreshFilmSources = refreshFilmSources;
-window.openBookModal = openBookModal;
-window.updateBookField = updateBookField;
-window.addBookTag = addBookTag;
-window.removeBookTag = removeBookTag;
-window.deleteGlobalTag = deleteGlobalTag;
-window.deleteRankingList = deleteRankingList;
-window.toggleService = toggleService;

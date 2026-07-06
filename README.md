@@ -7,6 +7,8 @@ A unified media tracking app for albums, films, and books.
 - **Music**: Search Spotify, track albums by release year
 - **Films**: Search Watchmode, track streaming availability, mark as "In Library", import best-of/ranking lists from CSV to badge films (e.g. "TSPDT #934")
 - **Books**: Search Open Library + Google Books, track reading status, add tags/notes
+- **Ratings & notes** on every item via the details modal (click a poster)
+- **PWA**: installable on your phone; the last-loaded version opens offline
 
 ## Setup
 
@@ -46,6 +48,22 @@ Just open `index.html` in a browser. No build step required.
 For Spotify to work locally, you'll need to either:
 - Use `netlify dev` to run the Netlify function locally
 - Enter your Spotify client secret directly (less secure)
+
+When deployed (or under `netlify dev`), the app gets its Spotify token from the
+Netlify function, so no Spotify secret ever needs to be entered in the browser.
+
+## Tests & Linting
+
+Pure logic (CSV parsing, ranking matching, sorting, escaping) lives in
+`src/shared.js` and is unit-tested:
+
+```bash
+npm install
+npm test      # Vitest unit tests
+npm run lint  # ESLint
+```
+
+Both run in CI on every pull request.
 
 ## License
 
